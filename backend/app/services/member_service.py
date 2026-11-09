@@ -104,20 +104,31 @@ class MemberService:
             self._enrich_member_calculations(m)
 
         # ── Bulk-fetch repayment progress (weeks_paid / total_paid) ────────────
-        # A single query fetches paid collections for all returned members so we
-        # never issue one query per member.  This matches the data that
-        # MemberDetailsModal computes via useCollections({ member_id }) on the
-        # frontend (payment_status == 'Paid', count = weeks_paid).
+        # Paginated query fetches ALL paid collections for returned members so we
+        # never hit the PostgREST 1 000-row limit and never issue one query per member.
+        # This matches the data that MemberDetailsModal computes via
+        # useCollections({ member_id }) on the frontend (payment_status == 'Paid',
+        # count = weeks_paid).
         member_ids = [str(m["id"]) for m in members]
         try:
-            coll_res = (
-                self.db.table("collections")
-                .select("member_id, amount_paid")
-                .in_("member_id", member_ids)
-                .eq("payment_status", "Paid")
-                .execute()
-            )
-            paid_rows = coll_res.data or []
+            paid_rows: list[dict] = []
+            PAGE_SIZE = 1000
+            offset = 0
+            while True:
+                coll_res = (
+                    self.db.table("collections")
+                    .select("member_id, amount_paid")
+                    .in_("member_id", member_ids)
+                    .eq("payment_status", "Paid")
+                    .order("created_at", desc=False)
+                    .range(offset, offset + PAGE_SIZE - 1)
+                    .execute()
+                )
+                page = coll_res.data or []
+                paid_rows.extend(page)
+                if len(page) < PAGE_SIZE:
+                    break
+                offset += PAGE_SIZE
         except Exception as e:
             logger.error("Failed to query collections for member progress: %s", e)
             raise HTTPException(status_code=500, detail=f"Database error loading member progress: {e}")

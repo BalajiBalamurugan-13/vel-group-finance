@@ -533,7 +533,10 @@ def test_service_today_collection_calculation(mock_db):
         },
     ]
 
-    mock_db.table.return_value.select.return_value.eq.return_value.order.return_value.order.return_value.execute.return_value.data = colls
+    exec_mock = MagicMock()
+    exec_mock.data = colls
+    mock_db.table.return_value.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value = exec_mock
+    mock_db.table.return_value.select.return_value.eq.return_value.order.return_value.order.return_value.execute.return_value = exec_mock
 
     summary = service.get_today_collections()
     assert summary["total_collected"] == Decimal("1520.00")

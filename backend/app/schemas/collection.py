@@ -145,6 +145,17 @@ class RecordWeekGroupBreakdown(BaseModel):
     pending_amount: Decimal
 
 
+class EligibleMemberPreview(BaseModel):
+    """Per-member data returned in the whole-week collection preview."""
+    member_id: UUID
+    member_name: str
+    member_code: Optional[str] = None
+    group_id: UUID
+    group_name: str
+    location: Optional[str] = None
+    weekly_installment: Decimal
+
+
 class RecordWeekPreviewResponse(BaseModel):
     business_week: int
     target_date: date
@@ -157,6 +168,7 @@ class RecordWeekPreviewResponse(BaseModel):
     total_pending_amount: Decimal
     total_already_paid_amount: Decimal
     groups: list[RecordWeekGroupBreakdown] = []
+    eligible_members: list[EligibleMemberPreview] = []
 
 
 class RecordWeekRequest(BaseModel):
@@ -165,6 +177,10 @@ class RecordWeekRequest(BaseModel):
     collector_id: Optional[UUID] = None
     group_ids: Optional[list[UUID]] = None
     remarks: Optional[str] = None
+    # Per-member amount overrides: member_id (str) → amount.
+    # Amount of 0 means the member did not pay this week — skip entirely (no record created).
+    # Absent entry means use the member's standard weekly installment.
+    member_overrides: Optional[dict[str, Decimal]] = None
 
 
 class RecordWeekResponse(BaseModel):
@@ -173,4 +189,5 @@ class RecordWeekResponse(BaseModel):
     total_recorded: int
     total_amount: Decimal
     skipped_count: int
+    zero_payment_count: int = 0
     errors: list[str] = []

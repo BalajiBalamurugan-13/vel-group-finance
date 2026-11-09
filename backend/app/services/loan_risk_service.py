@@ -88,21 +88,29 @@ class LoanRiskService:
         }
         cycle_ids = [cid for cid in member_cycle_map.values() if cid]
 
-        # 3. Bulk fetch all paid collections for these cycles
+        # 3. Bulk fetch all paid collections for these cycles (paginated)
         cycle_collections: dict[str, list[dict]] = {}
         if cycle_ids:
             try:
-                colls_res = (
-                    self.db.table("collections")
-                    .select("loan_cycle_id, amount_paid, payment_date")
-                    .in_("loan_cycle_id", cycle_ids)
-                    .eq("payment_status", "Paid")
-                    .order("payment_date", desc=True)
-                    .execute()
-                )
-                for col in (colls_res.data or []):
-                    c_id = str(col.get("loan_cycle_id"))
-                    cycle_collections.setdefault(c_id, []).append(col)
+                PAGE_SIZE = 1000
+                offset = 0
+                while True:
+                    colls_res = (
+                        self.db.table("collections")
+                        .select("loan_cycle_id, amount_paid, payment_date")
+                        .in_("loan_cycle_id", cycle_ids)
+                        .eq("payment_status", "Paid")
+                        .order("payment_date", desc=True)
+                        .range(offset, offset + PAGE_SIZE - 1)
+                        .execute()
+                    )
+                    page = colls_res.data or []
+                    for col in page:
+                        c_id = str(col.get("loan_cycle_id"))
+                        cycle_collections.setdefault(c_id, []).append(col)
+                    if len(page) < PAGE_SIZE:
+                        break
+                    offset += PAGE_SIZE
             except Exception as e:
                 logger.error("Failed to query collections for risk analysis: %s", e)
 

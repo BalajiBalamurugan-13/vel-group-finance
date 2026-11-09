@@ -27,6 +27,59 @@ from app.services.dashboard_service import invalidate_dashboard_cache
 logger = logging.getLogger(__name__)
 
 
+def _fetch_all_paginated(
+    db: Client,
+    table: str,
+    select_cols: str,
+    filters: Optional[dict] = None,
+    order_col: str = "created_at",
+    order_desc: bool = False,
+    page_size: int = 1000,
+) -> list[dict]:
+    """
+    Fetches all matching rows from a PostgREST table, bypassing the default
+    1,000-row response limit by issuing deterministic range-based pages.
+
+    Args:
+        db:          Supabase client.
+        table:       Table name.
+        select_cols: Columns to select (PostgREST SELECT string).
+        filters:     Dict of {method_name: (args...)} or simple eq-style filters.
+                     Supported keys: "eq", "in_", "gte", "lte" — each maps to a
+                     list of (column, value) tuples so multiple filters of the
+                     same type are allowed.
+        order_col:   Column used for deterministic ordering (must be indexed).
+        order_desc:  Whether to order descending.
+        page_size:   Rows per page (must match the PostgREST ``max_rows`` limit
+                     or be smaller; defaults to 1 000 which is the Supabase default).
+
+    Returns:
+        A flat list of all matching row dicts.
+    """
+    all_rows: list[dict] = []
+    offset = 0
+    while True:
+        query = db.table(table).select(select_cols)
+        # Apply filters
+        if filters:
+            for col, value in filters.get("eq", []):
+                query = query.eq(col, value)
+            for col, values in filters.get("in_", []):
+                query = query.in_(col, values)
+            for col, value in filters.get("gte", []):
+                query = query.gte(col, value)
+            for col, value in filters.get("lte", []):
+                query = query.lte(col, value)
+        query = query.order(order_col, desc=order_desc)
+        query = query.range(offset, offset + page_size - 1)
+        page_data = query.execute().data or []
+        all_rows.extend(page_data)
+        if len(page_data) < page_size:
+            break
+        offset += page_size
+    return all_rows
+
+
 class CollectionService:
     """
     Service layer for Collections Management.
@@ -499,11 +552,31 @@ class CollectionService:
         if to_date:
             query = query.lte("payment_date", to_date.isoformat())
 
-        query = query.order("payment_date", desc=True).order("created_at", desc=True)
-        response = query.execute()
+        # Build deterministic order: most-recent payment first.
+        # We paginate on "created_at" (stable, indexed) so we always use the same
+        # ordering column for the range calculation even though we also sort by
+        # payment_date in-memory after collecting all pages.
+        PAGE_SIZE = 1000
+        all_results: list[dict] = []
+        offset = 0
+        while True:
+            paged_query = (
+                query
+                .order("created_at", desc=True)
+                .range(offset, offset + PAGE_SIZE - 1)
+            )
+            page = paged_query.execute().data or []
+            all_results.extend(page)
+            if len(page) < PAGE_SIZE:
+                break
+            offset += PAGE_SIZE
 
-        results = response.data or []
-        return self._enrich_collections_batch(results)
+        # Re-sort: payment_date desc, then created_at desc (mirrors the original ordering).
+        all_results.sort(
+            key=lambda c: (c.get("payment_date") or "", c.get("created_at") or ""),
+            reverse=True,
+        )
+        return self._enrich_collections_batch(all_results)
 
     def get_collection_by_id(self, collection_id: UUID) -> dict:
         """
@@ -680,18 +753,28 @@ class CollectionService:
             if gid:
                 active_members_by_group[gid] = active_members_by_group.get(gid, 0) + 1
 
-        # ── Bulk-fetch paid collections for all active groups in a single query ──
+        # ── Bulk-fetch paid collections for all active groups (paginated) ──────
         all_paid_rows = []
         try:
-            colls_res = (
-                self.db.table("collections")
-                .select("group_id, amount_paid, week_number, payment_date")
-                .in_("group_id", group_ids)
-                .eq("payment_status", "Paid")
-                .execute()
-            )
-            if hasattr(colls_res, "data") and isinstance(colls_res.data, list):
-                all_paid_rows = colls_res.data
+            PAGE_SIZE = 1000
+            offset = 0
+            while True:
+                colls_res = (
+                    self.db.table("collections")
+                    .select("group_id, amount_paid, week_number, payment_date")
+                    .in_("group_id", group_ids)
+                    .eq("payment_status", "Paid")
+                    .order("created_at", desc=False)
+                    .range(offset, offset + PAGE_SIZE - 1)
+                    .execute()
+                )
+                page = colls_res.data or []
+                all_paid_rows.extend(page)
+                if len(page) < PAGE_SIZE:
+                    break
+                offset += PAGE_SIZE
+            if not all_paid_rows and hasattr(colls_res, "data") and not isinstance(colls_res.data, list):
+                raise ValueError("Unexpected response format")
         except Exception as e:
             logger.debug("Bulk fetch collections in_ query failed: %s", e)
 
@@ -742,7 +825,7 @@ class CollectionService:
             gid = str(g["id"])
             active_count = active_members_by_group.get(gid, 0)
 
-            weekly_inst = get_effective_weekly_installment(g, scheme)
+            weekly_inst = get_effective_weekly_installment(g, scheme, self.db)
             total_weeks = int(scheme["total_weeks"])
             
             # Query all paid collections for this group
@@ -922,7 +1005,7 @@ class CollectionService:
                 scheme = loan_cycle.get("scheme")
 
             if scheme:
-                weekly_inst = get_effective_weekly_installment(group, scheme)
+                weekly_inst = get_effective_weekly_installment(group, scheme, self.db)
                 total_weeks = int(scheme["total_weeks"])
                 item["weekly_installment"] = weekly_inst
                 item["total_weeks"] = total_weeks
@@ -959,7 +1042,7 @@ class CollectionService:
             item["group_name"] = group.get("group_name")
             item["location"] = group.get("location")
         if scheme:
-            weekly_inst = get_effective_weekly_installment(group, scheme)
+            weekly_inst = get_effective_weekly_installment(group, scheme, self.db)
             total_weeks = int(scheme["total_weeks"])
             item["weekly_installment"] = weekly_inst
             item["total_weeks"] = total_weeks
@@ -1014,7 +1097,7 @@ class CollectionService:
         # 1. Fetch active groups
         group_query = (
             self.db.table("groups")
-            .select("id, group_name, location, status, scheme:schemes(*)")
+            .select("id, group_code, group_name, location, status, start_date, weekly_installment, scheme:schemes(*)")
             .eq("status", "Active")
         )
         if group_ids is not None:
@@ -1035,6 +1118,12 @@ class CollectionService:
             group_query = group_query.in_("id", [str(gid) for gid in group_ids])
         groups_res = group_query.order("group_name").execute()
         active_groups = groups_res.data or []
+        # Scope C: Exclude groups that haven't started yet as of target_date.
+        # A group with start_date > target_date is not yet eligible for collection.
+        active_groups = [
+            g for g in active_groups
+            if not g.get("start_date") or g["start_date"] <= target_date.isoformat()
+        ]
         group_map = {str(g["id"]): g for g in active_groups}
         active_gids = list(group_map.keys())
 
@@ -1056,18 +1145,21 @@ class CollectionService:
         # 2. Fetch active members
         members_res = (
             self.db.table("members")
-            .select("id, member_name, phone_number, group_id, status")
+            .select("id, member_code, member_name, phone_number, group_id, status, joined_date")
             .eq("status", "Active")
             .in_("group_id", active_gids)
             .execute()
         )
-        active_members = members_res.data or []
+        active_members = [
+            m for m in (members_res.data or [])
+            if not m.get("joined_date") or m["joined_date"] <= target_date.isoformat()
+        ]
         active_mids = [str(m["id"]) for m in active_members]
 
         # 3. Fetch latest active loan cycles
         cycles_res = (
             self.db.table("loan_cycles")
-            .select("id, member_id, cycle_number, status, scheme:schemes(*)")
+            .select("id, member_id, cycle_number, status, start_date, scheme:schemes(*)")
             .in_("member_id", active_mids)
             .eq("status", "Active")
             .order("cycle_number", desc=True)
@@ -1077,23 +1169,34 @@ class CollectionService:
         for c in (cycles_res.data or []):
             mid = str(c["member_id"])
             if mid not in cycle_map:
-                cycle_map[mid] = c
+                c_start = c.get("start_date")
+                if not c_start or c_start <= target_date.isoformat():
+                    cycle_map[mid] = c
 
         active_cids = [str(c["id"]) for c in cycle_map.values()]
 
-        # 4. Fetch paid collections for these cycles
+        # 4. Fetch paid collections for these cycles (paginated — bypasses PostgREST 1 000-row limit)
         colls_map: dict[str, list[dict]] = {}
         if active_cids:
-            colls_res = (
-                self.db.table("collections")
-                .select("id, member_id, loan_cycle_id, week_number, payment_date, amount_paid, payment_status")
-                .in_("loan_cycle_id", active_cids)
-                .eq("payment_status", "Paid")
-                .execute()
-            )
-            for cl in (colls_res.data or []):
-                mid = str(cl["member_id"])
-                colls_map.setdefault(mid, []).append(cl)
+            PAGE_SIZE = 1000
+            offset = 0
+            while True:
+                colls_res = (
+                    self.db.table("collections")
+                    .select("id, member_id, loan_cycle_id, week_number, payment_date, amount_paid, payment_status")
+                    .in_("loan_cycle_id", active_cids)
+                    .eq("payment_status", "Paid")
+                    .order("created_at", desc=False)
+                    .range(offset, offset + PAGE_SIZE - 1)
+                    .execute()
+                )
+                page = colls_res.data or []
+                for cl in page:
+                    mid = str(cl["member_id"])
+                    colls_map.setdefault(mid, []).append(cl)
+                if len(page) < PAGE_SIZE:
+                    break
+                offset += PAGE_SIZE
 
         # 5. Evaluate eligibility & group breakdown
         group_stats = {
@@ -1104,7 +1207,7 @@ class CollectionService:
                 "active_members": 0,
                 "pending_members": 0,
                 "already_paid_members": 0,
-                "weekly_installment": get_effective_weekly_installment(group_map[gid], group_map[gid].get("scheme") or {}),
+                "weekly_installment": get_effective_weekly_installment(group_map[gid], group_map[gid].get("scheme") or {}, self.db),
                 "pending_amount": Decimal("0.00"),
                 "paid_amount": Decimal("0.00"),
             }
@@ -1117,6 +1220,8 @@ class CollectionService:
         eligible_count = 0
         already_paid_count = 0
 
+        eligible_members_list: list[dict] = []
+
         for m in active_members:
             mid = str(m["id"])
             gid = str(m["group_id"])
@@ -1126,7 +1231,7 @@ class CollectionService:
 
             scheme = group.get("scheme") or {}
             total_weeks = int(scheme.get("total_weeks") or 20)
-            weekly_inst = get_effective_weekly_installment(group, scheme)
+            weekly_inst = get_effective_weekly_installment(group, scheme, self.db)
 
             m_cycle = cycle_map.get(mid)
             if not m_cycle:
@@ -1154,6 +1259,15 @@ class CollectionService:
                 group_stats[gid]["pending_members"] += 1
                 group_stats[gid]["pending_amount"] += weekly_inst
                 total_pending_amount += weekly_inst
+                eligible_members_list.append({
+                    "member_id": str(m["id"]),
+                    "member_name": m.get("member_name", ""),
+                    "member_code": m.get("member_code"),
+                    "group_id": gid,
+                    "group_name": group.get("group_name", ""),
+                    "location": group.get("location"),
+                    "weekly_installment": weekly_inst,
+                })
 
         return {
             "business_week": bw,
@@ -1167,6 +1281,7 @@ class CollectionService:
             "total_pending_amount": total_pending_amount,
             "total_already_paid_amount": total_already_paid_amount,
             "groups": list(group_stats.values()),
+            "eligible_members": eligible_members_list,
         }
 
     def record_whole_week_collections(self, data: RecordWeekRequest) -> dict:
@@ -1181,7 +1296,7 @@ class CollectionService:
         # 1. Fetch active groups
         group_query = (
             self.db.table("groups")
-            .select("id, group_name, location, status, scheme:schemes(*)")
+            .select("id, group_code, group_name, location, status, start_date, weekly_installment, scheme:schemes(*)")
             .eq("status", "Active")
         )
         if data.group_ids is not None:
@@ -1192,11 +1307,18 @@ class CollectionService:
                     "total_recorded": 0,
                     "total_amount": Decimal("0.00"),
                     "skipped_count": 0,
+                    "zero_payment_count": 0,
                     "errors": ["No active groups found for the selected filter."],
                 }
             group_query = group_query.in_("id", [str(gid) for gid in data.group_ids])
         groups_res = group_query.order("group_name").execute()
         active_groups = groups_res.data or []
+        # Scope C: Exclude groups that haven't started yet as of target_date.
+        # A group with start_date > target_date is not yet eligible for collection.
+        active_groups = [
+            g for g in active_groups
+            if not g.get("start_date") or g["start_date"] <= target_date.isoformat()
+        ]
         group_map = {str(g["id"]): g for g in active_groups}
         active_gids = list(group_map.keys())
 
@@ -1207,24 +1329,28 @@ class CollectionService:
                 "total_recorded": 0,
                 "total_amount": Decimal("0.00"),
                 "skipped_count": 0,
+                "zero_payment_count": 0,
                 "errors": ["No active groups found."],
             }
 
         # 2. Fetch active members
         members_res = (
             self.db.table("members")
-            .select("id, member_name, phone_number, group_id, status")
+            .select("id, member_code, member_name, phone_number, group_id, status, joined_date")
             .eq("status", "Active")
             .in_("group_id", active_gids)
             .execute()
         )
-        active_members = members_res.data or []
+        active_members = [
+            m for m in (members_res.data or [])
+            if not m.get("joined_date") or m["joined_date"] <= target_date.isoformat()
+        ]
         active_mids = [str(m["id"]) for m in active_members]
 
         # 3. Fetch active loan cycles
         cycles_res = (
             self.db.table("loan_cycles")
-            .select("id, member_id, cycle_number, status, scheme:schemes(*)")
+            .select("id, member_id, cycle_number, status, start_date, scheme:schemes(*)")
             .in_("member_id", active_mids)
             .eq("status", "Active")
             .order("cycle_number", desc=True)
@@ -1234,23 +1360,34 @@ class CollectionService:
         for c in (cycles_res.data or []):
             mid = str(c["member_id"])
             if mid not in cycle_map:
-                cycle_map[mid] = c
+                c_start = c.get("start_date")
+                if not c_start or c_start <= target_date.isoformat():
+                    cycle_map[mid] = c
 
         active_cids = [str(c["id"]) for c in cycle_map.values()]
 
-        # 4. Fetch paid collections
+        # 4. Fetch paid collections (paginated — bypasses PostgREST 1 000-row limit)
         colls_map: dict[str, list[dict]] = {}
         if active_cids:
-            colls_res = (
-                self.db.table("collections")
-                .select("id, member_id, loan_cycle_id, week_number, payment_date, amount_paid, payment_status")
-                .in_("loan_cycle_id", active_cids)
-                .eq("payment_status", "Paid")
-                .execute()
-            )
-            for cl in (colls_res.data or []):
-                mid = str(cl["member_id"])
-                colls_map.setdefault(mid, []).append(cl)
+            PAGE_SIZE = 1000
+            offset = 0
+            while True:
+                colls_res = (
+                    self.db.table("collections")
+                    .select("id, member_id, loan_cycle_id, week_number, payment_date, amount_paid, payment_status")
+                    .in_("loan_cycle_id", active_cids)
+                    .eq("payment_status", "Paid")
+                    .order("created_at", desc=False)
+                    .range(offset, offset + PAGE_SIZE - 1)
+                    .execute()
+                )
+                page = colls_res.data or []
+                for cl in page:
+                    mid = str(cl["member_id"])
+                    colls_map.setdefault(mid, []).append(cl)
+                if len(page) < PAGE_SIZE:
+                    break
+                offset += PAGE_SIZE
 
         # 5. Resolve default collector
         collector_id = self._get_or_create_default_collector_id(data.collector_id)
@@ -1259,10 +1396,18 @@ class CollectionService:
         insert_rows = []
         members_to_complete = []
         skipped_count = 0
+        zero_payment_count = 0
         total_amount = Decimal("0.00")
         errors = []
 
         default_remarks = data.remarks or f"Business Week {bw} bulk collection"
+
+        # Build a normalised member_overrides map: member_id (str) -> Decimal amount.
+        # An override of 0 means the member did not pay this week — skip entirely.
+        member_overrides: dict[str, Decimal] = {}
+        if data.member_overrides:
+            for k, v in data.member_overrides.items():
+                member_overrides[str(k)] = Decimal(str(v))
 
         for m in active_members:
             mid = str(m["id"])
@@ -1273,11 +1418,11 @@ class CollectionService:
 
             scheme = group.get("scheme") or {}
             total_weeks = int(scheme.get("total_weeks") or 20)
-            weekly_inst = get_effective_weekly_installment(group, scheme)
+            weekly_inst = get_effective_weekly_installment(group, scheme, self.db)
 
             m_cycle = cycle_map.get(mid)
             if not m_cycle:
-                errors.append(f"Member {m.get('member_name', mid)}: No active loan cycle")
+                errors.append(f"Member {m.get('member_name', mid)}: No active loan cycle eligible on {target_date.isoformat()}")
                 continue
 
             cid = str(m_cycle["id"])
@@ -1298,6 +1443,18 @@ class CollectionService:
                 skipped_count += 1
                 continue
 
+            # Determine actual amount: use override if provided, otherwise standard installment.
+            if mid in member_overrides:
+                amount_to_record = member_overrides[mid]
+            else:
+                amount_to_record = weekly_inst
+
+            # Zero payment means the member did not pay this week — skip without creating a record.
+            # Their week number does NOT advance; they remain pending.
+            if amount_to_record <= Decimal("0.00"):
+                zero_payment_count += 1
+                continue
+
             insert_rows.append({
                 "loan_cycle_id": cid,
                 "member_id": mid,
@@ -1305,23 +1462,28 @@ class CollectionService:
                 "collector_id": collector_id,
                 "week_number": next_week,
                 "payment_date": target_date.isoformat(),
-                "amount_paid": float(weekly_inst),
+                "amount_paid": float(amount_to_record),
                 "payment_status": PaymentStatus.PAID.value,
                 "remarks": default_remarks,
             })
-            total_amount += weekly_inst
+            total_amount += amount_to_record
 
             if next_week >= total_weeks:
                 members_to_complete.append((mid, cid))
 
         if not insert_rows:
+            # All members were either already paid, completed, or explicitly set to ₹0.
+            all_msg = "All active members have already paid for this week."
+            if zero_payment_count > 0 and skipped_count == 0:
+                all_msg = f"All {zero_payment_count} eligible members had a ₹0 override — no payments recorded."
             return {
                 "business_week": bw,
                 "payment_date": target_date,
                 "total_recorded": 0,
                 "total_amount": Decimal("0.00"),
                 "skipped_count": skipped_count,
-                "errors": errors or ["All active members have already paid for this week."],
+                "zero_payment_count": zero_payment_count,
+                "errors": errors or [all_msg],
             }
 
         # 7. Execute batch inserts in chunks of 50
@@ -1351,6 +1513,7 @@ class CollectionService:
             "total_recorded": total_inserted,
             "total_amount": total_amount,
             "skipped_count": skipped_count,
+            "zero_payment_count": zero_payment_count,
             "errors": errors,
         }
 

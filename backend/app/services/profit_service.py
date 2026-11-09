@@ -135,15 +135,25 @@ class ProfitService:
             if c.get("status") == "Active":
                 active_cycles_count += 1
 
-        # 4. Actual Collections & Principal Recovery (Sections 14 & 21)
+        # 4. Actual Collections & Principal Recovery (Sections 14 & 21) — paginated
         try:
-            collections_res = (
-                self.db.table("collections")
-                .select("loan_cycle_id, amount_paid, payment_status")
-                .eq("payment_status", "Paid")
-                .execute()
-            )
-            collections_data = collections_res.data or []
+            collections_data: list[dict] = []
+            PAGE_SIZE = 1000
+            offset = 0
+            while True:
+                collections_res = (
+                    self.db.table("collections")
+                    .select("loan_cycle_id, amount_paid, payment_status")
+                    .eq("payment_status", "Paid")
+                    .order("created_at", desc=False)
+                    .range(offset, offset + PAGE_SIZE - 1)
+                    .execute()
+                )
+                page = collections_res.data or []
+                collections_data.extend(page)
+                if len(page) < PAGE_SIZE:
+                    break
+                offset += PAGE_SIZE
         except Exception as e:
             logger.error("Failed to query collections in get_profit_summary: %s", e, exc_info=True)
             raise
@@ -261,14 +271,24 @@ class ProfitService:
                 w = get_business_week(d)
                 members_by_week[w] = members_by_week.get(w, 0) + 1
 
-        # 4. Fetch collections
+        # 4. Fetch collections (paginated — bypasses PostgREST 1 000-row limit)
         try:
-            colls_res = (
-                self.db.table("collections")
-                .select("amount_paid, payment_date, week_number, payment_status")
-                .execute()
-            )
-            collections = colls_res.data or []
+            collections: list[dict] = []
+            PAGE_SIZE = 1000
+            offset = 0
+            while True:
+                colls_res = (
+                    self.db.table("collections")
+                    .select("amount_paid, payment_date, week_number, payment_status")
+                    .order("created_at", desc=False)
+                    .range(offset, offset + PAGE_SIZE - 1)
+                    .execute()
+                )
+                page = colls_res.data or []
+                collections.extend(page)
+                if len(page) < PAGE_SIZE:
+                    break
+                offset += PAGE_SIZE
         except Exception as e:
             logger.error("Failed to query collections for weekly financials: %s", e)
             raise HTTPException(status_code=500, detail=f"Database error loading collections for weekly financials: {e}")
