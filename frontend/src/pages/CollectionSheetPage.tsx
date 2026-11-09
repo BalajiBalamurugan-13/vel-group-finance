@@ -217,15 +217,15 @@ export function CollectionSheetPage() {
 
   // Count active members in the active groups
   const activeMembersCount = useMemo(() => {
-    return activeGroups.reduce((acc, g) => acc + (g.member_count || 5), 0);
-  }, [activeGroups]);
+    return activeGroups.reduce((acc, g) => acc + (g.member_count ?? (membersByGroupId.get(g.id)?.length || 0)), 0);
+  }, [activeGroups, membersByGroupId]);
 
   // Total weekly target amount for active groups
   const activeTotalTarget = useMemo(() => {
     return activeGroups.reduce((acc, g) => {
       const gMembers = membersByGroupId.get(g.id) || [];
       const installment = g.weekly_installment || g.scheme?.weekly_installment || 760;
-      const count = g.member_count || gMembers.length || 5;
+      const count = g.member_count ?? (gMembers.length || 0);
       return acc + count * installment;
     }, 0);
   }, [activeGroups, membersByGroupId]);
@@ -625,7 +625,7 @@ export function CollectionSheetPage() {
                       const group = item.group;
                       const groupMembers = item.members || [];
                       const weeklyInstallment = group.weekly_installment || group.scheme?.weekly_installment || 760;
-                      const groupTarget = (group.member_count || groupMembers.length || 5) * weeklyInstallment;
+                      const groupTarget = (group.member_count ?? (groupMembers.length || 0)) * weeklyInstallment;
 
                       return (
                         <div

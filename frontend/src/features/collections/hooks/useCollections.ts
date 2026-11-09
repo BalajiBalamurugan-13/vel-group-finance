@@ -160,24 +160,9 @@ export function useRecordWholeWeek() {
   return useMutation({
     mutationFn: collectionApi.recordWholeWeek,
     onSuccess: (_result) => {
-      // Optimistically advance weeks_paid for all members in client cache immediately
-      queryClient.setQueriesData({ queryKey: ['members'] }, (oldData: any) => {
-        if (!oldData) return oldData;
-        if (Array.isArray(oldData)) {
-          return oldData.map((m: any) => {
-            if (m.status === 'Active') {
-              return {
-                ...m,
-                weeks_paid: (m.weeks_paid || 0) + 1,
-              };
-            }
-            return m;
-          });
-        }
-        return oldData;
-      });
-
-      // Invalidate active collections, dashboard, weekly summary, and members in background
+      // Invalidate all relevant queries so the UI reflects the actual recorded state.
+      // We do NOT optimistically mutate weeks_paid here because some members may have been
+      // skipped (₹0 override) and incrementing their weeks_paid would be incorrect.
       queryClient.invalidateQueries({ queryKey: COLLECTIONS_QUERY_KEY });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
       queryClient.invalidateQueries({ queryKey: ['weekly-collection-summary'] });

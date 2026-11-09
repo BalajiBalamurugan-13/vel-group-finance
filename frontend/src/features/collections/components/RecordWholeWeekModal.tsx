@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Calendar,
@@ -10,6 +10,7 @@ import {
   ChevronUp,
   Clock,
   Sparkles,
+  Users,
 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { formatCurrency } from '@/utils/format';
@@ -18,7 +19,7 @@ import {
   useRecordWeekPreview,
   useRecordWholeWeek,
 } from '../hooks/useCollections';
-import type { RecordWeekResponse } from '../types';
+import type { EligibleMemberPreview, RecordWeekResponse } from '../types';
 import { useLanguage } from '@/i18n';
 import { cn } from '@/lib/cn';
 
@@ -84,7 +85,11 @@ export function RecordWholeWeekModal({
   const [selectedDate, setSelectedDate] = useState<string>(getNearestSunday);
   const [remarks, setRemarks] = useState<string>('');
   const [showGroupsBreakdown, setShowGroupsBreakdown] = useState<boolean>(false);
+  const [showMemberList, setShowMemberList] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Per-member amount overrides: member_id -> amount string ('' = use default; '0' = skip)
+  const [memberAmounts, setMemberAmounts] = useState<Record<string, string>>({});
 
   // Fetch all active groups to allow day-based filtering
   const { data: allGroups = [] } = useGroups({ status: 'Active' });
@@ -136,16 +141,23 @@ export function RecordWholeWeekModal({
 
   const { mutateAsync: recordWholeWeek, isPending: isSubmitting } = useRecordWholeWeek();
 
-  // Reset states on open
+  // Reset states on open or when eligible members change
   useEffect(() => {
     if (isOpen) {
       setErrorMessage(null);
       setShowGroupsBreakdown(false);
+      setShowMemberList(false);
     }
   }, [isOpen]);
 
+  // Reset member amounts when the preview (eligible member list) changes
+  useEffect(() => {
+    setMemberAmounts({});
+  }, [preview?.business_week, selectedDate, dayFilter]);
+
   const handleClose = () => {
     setErrorMessage(null);
+    setMemberAmounts({});
     onClose();
   };
 
@@ -158,16 +170,80 @@ export function RecordWholeWeekModal({
     }
   };
 
+  const updateMemberAmount = useCallback((memberId: string, value: string) => {
+    setMemberAmounts((prev) => ({ ...prev, [memberId]: value }));
+  }, []);
+
+  const setAllToZero = useCallback(() => {
+    if (!preview?.eligible_members) return;
+    const zeroes: Record<string, string> = {};
+    for (const m of preview.eligible_members) {
+      zeroes[m.member_id] = '0';
+    }
+    setMemberAmounts(zeroes);
+  }, [preview?.eligible_members]);
+
+  const resetAllToDefault = useCallback(() => {
+    setMemberAmounts({});
+  }, []);
+
+  // Computed values considering overrides
+  const { effectiveTotal, payingCount, zeroCount } = useMemo(() => {
+    if (!preview?.eligible_members) {
+      return {
+        effectiveTotal: Number(preview?.total_pending_amount ?? 0),
+        payingCount: preview?.eligible_members_count ?? 0,
+        zeroCount: 0,
+      };
+    }
+    let total = 0;
+    let paying = 0;
+    let zeros = 0;
+    for (const m of preview.eligible_members) {
+      const rawOverride = memberAmounts[m.member_id];
+      if (rawOverride !== undefined) {
+        const overrideAmt = parseFloat(rawOverride);
+        if (isNaN(overrideAmt) || overrideAmt <= 0) {
+          zeros++;
+        } else {
+          total += overrideAmt;
+          paying++;
+        }
+      } else {
+        // No override — use standard installment
+        total += Number(m.weekly_installment);
+        paying++;
+      }
+    }
+    return { effectiveTotal: total, payingCount: paying, zeroCount: zeros };
+  }, [preview?.eligible_members, memberAmounts]);
+
   const handleConfirm = async () => {
     if (!preview) return;
     setErrorMessage(null);
 
-    if (preview.eligible_members_count === 0) {
+    const eligibleCount = preview.eligible_members_count;
+    if (eligibleCount === 0) {
       const dayName = dayFilter === 'sunday' ? 'Sunday' : dayFilter === 'monday' ? 'Monday' : 'the week';
       setErrorMessage(
         `All active members for ${dayName} have already paid their installments for Business Week ${preview.business_week}.`
       );
       return;
+    }
+
+    // Build member_overrides: only send entries that differ from default or are explicitly ₹0
+    const overrides: Record<string, number> = {};
+    let hasOverrides = false;
+    if (preview.eligible_members) {
+      for (const m of preview.eligible_members) {
+        const rawOverride = memberAmounts[m.member_id];
+        if (rawOverride !== undefined) {
+          const overrideAmt = parseFloat(rawOverride);
+          // Send the override regardless (including 0 to signal "skip")
+          overrides[m.member_id] = isNaN(overrideAmt) ? 0 : Math.max(0, overrideAmt);
+          hasOverrides = true;
+        }
+      }
     }
 
     try {
@@ -179,6 +255,7 @@ export function RecordWholeWeekModal({
         remarks:
           remarks.trim() ||
           `Business Week ${preview.business_week}${dayLabel ? ` ${dayLabel}` : ''} bulk recording (${formatDateDisplay(selectedDate)})`,
+        ...(hasOverrides ? { member_overrides: overrides } : {}),
       });
 
       onSuccess(res);
@@ -199,7 +276,6 @@ export function RecordWholeWeekModal({
 
   if (!isOpen) return null;
 
-  const totalPendingAmountNum = preview ? Number(preview.total_pending_amount) : 0;
   const eligibleCount = preview?.eligible_members_count ?? 0;
   const alreadyPaidCount = preview?.already_paid_count ?? 0;
 
@@ -413,11 +489,13 @@ export function RecordWholeWeekModal({
                   {isPreviewLoading ? (
                     <span className="text-secondary-400 text-xl font-normal">Calculating...</span>
                   ) : (
-                    formatCurrency(totalPendingAmountNum)
+                    formatCurrency(effectiveTotal)
                   )}
                 </div>
                 <p className="text-xs text-secondary-600 mt-1">
-                  For {eligibleCount} customer installment{eligibleCount === 1 ? '' : 's'} across {preview?.groups?.length || 0} groups
+                  {zeroCount > 0
+                    ? `${payingCount} paying · ${zeroCount} skipped (₹0)`
+                    : `For ${eligibleCount} customer installment${eligibleCount === 1 ? '' : 's'} across ${preview?.groups?.length || 0} groups`}
                 </p>
               </div>
 
@@ -447,7 +525,7 @@ export function RecordWholeWeekModal({
               <div className="bg-surface/80 rounded-lg p-2 border border-primary-100/60">
                 <div className="text-[10px] font-medium text-secondary-500 uppercase">To Record</div>
                 <div className="text-sm font-bold text-emerald-600">
-                  {eligibleCount}
+                  {payingCount}
                 </div>
               </div>
               <div className="bg-surface/80 rounded-lg p-2 border border-primary-100/60">
@@ -477,6 +555,126 @@ export function RecordWholeWeekModal({
               className="w-full rounded-lg border border-border bg-surface px-3 py-2 text-sm text-secondary-900 shadow-xs focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
             />
           </div>
+
+          {/* Per-Member Amount Overrides */}
+          {preview?.eligible_members && preview.eligible_members.length > 0 && (
+            <div className="rounded-xl border border-border overflow-hidden">
+              <button
+                type="button"
+                onClick={() => setShowMemberList(!showMemberList)}
+                className="w-full flex items-center justify-between px-4 py-3 bg-secondary-50/70 hover:bg-secondary-100/70 transition-colors text-left"
+              >
+                <div className="flex items-center gap-2">
+                  <Users className="w-4 h-4 text-secondary-500" />
+                  <span className="text-xs font-semibold text-secondary-800">
+                    Adjust Member Amounts ({preview.eligible_members.length} eligible)
+                  </span>
+                  {zeroCount > 0 && (
+                    <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
+                      {zeroCount} skipped
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1 text-xs text-secondary-500">
+                  <span>{showMemberList ? 'Hide' : 'Show / Edit'}</span>
+                  {showMemberList ? (
+                    <ChevronUp className="w-4 h-4" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4" />
+                  )}
+                </div>
+              </button>
+
+              {showMemberList && (
+                <div className="bg-surface">
+                  {/* Quick Actions */}
+                  <div className="flex items-center gap-2 px-4 py-2 border-b border-border bg-secondary-50/50">
+                    <span className="text-[11px] text-secondary-500 mr-1">Quick set all to:</span>
+                    <button
+                      type="button"
+                      onClick={resetAllToDefault}
+                      className="px-2 py-1 text-[11px] font-semibold rounded-md bg-emerald-100 text-emerald-800 hover:bg-emerald-200 transition-colors"
+                    >
+                      Default ₹
+                    </button>
+                    <button
+                      type="button"
+                      onClick={setAllToZero}
+                      className="px-2 py-1 text-[11px] font-semibold rounded-md bg-secondary-100 text-secondary-700 hover:bg-secondary-200 transition-colors"
+                    >
+                      ₹0 (skip all)
+                    </button>
+                  </div>
+
+                  <div className="max-h-64 overflow-y-auto divide-y divide-border">
+                    {preview.eligible_members.map((m: EligibleMemberPreview) => {
+                      const rawAmt = memberAmounts[m.member_id];
+                      const displayAmt = rawAmt !== undefined ? rawAmt : String(Number(m.weekly_installment));
+                      const parsedAmt = parseFloat(displayAmt);
+                      const isZero = !isNaN(parsedAmt) && parsedAmt <= 0;
+                      const isOverridden = rawAmt !== undefined;
+                      const isPartial = !isNaN(parsedAmt) && parsedAmt > 0 && parsedAmt < Number(m.weekly_installment);
+
+                      return (
+                        <div
+                          key={m.member_id}
+                          className={cn(
+                            'flex items-center justify-between px-4 py-2.5 text-xs transition-colors',
+                            isZero
+                              ? 'bg-secondary-50 opacity-60'
+                              : isOverridden
+                              ? 'bg-amber-50/50'
+                              : 'hover:bg-secondary-50/50'
+                          )}
+                        >
+                          <div className="min-w-0 flex-1 pr-3">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {m.member_code && (
+                                <span className="font-mono text-[10px] font-bold px-1 py-0.5 rounded bg-secondary-100 text-secondary-600">
+                                  {m.member_code}
+                                </span>
+                              )}
+                              <span className={cn('font-semibold truncate', isZero ? 'line-through text-secondary-400' : 'text-secondary-900')}>
+                                {m.member_name}
+                              </span>
+                              {isZero && (
+                                <span className="text-[10px] text-secondary-400 font-medium">skipped</span>
+                              )}
+                              {isPartial && (
+                                <span className="text-[10px] text-amber-700 font-semibold">partial</span>
+                              )}
+                            </div>
+                            <p className="text-[10px] text-secondary-400 mt-0.5 truncate">
+                              {m.group_name}{m.location ? ` · ${m.location}` : ''}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 flex-shrink-0">
+                            <span className="text-[11px] text-secondary-400">₹</span>
+                            <input
+                              type="number"
+                              step="10"
+                              min="0"
+                              value={displayAmt}
+                              onChange={(e) => updateMemberAmount(m.member_id, e.target.value)}
+                              className={cn(
+                                'w-24 h-7 px-2 text-right font-mono font-bold text-xs border rounded-lg focus:ring-1 focus:ring-primary-500 focus:outline-none',
+                                isZero
+                                  ? 'border-secondary-200 bg-secondary-50 text-secondary-400'
+                                  : isOverridden
+                                  ? 'border-amber-300 bg-amber-50 text-amber-900'
+                                  : 'border-border bg-surface text-secondary-900'
+                              )}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Collapsible Group Breakdown */}
           {preview?.groups && preview.groups.length > 0 && (
@@ -538,6 +736,7 @@ export function RecordWholeWeekModal({
             <Clock className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
             <p>
               Each customer's payment advances their sequential installment week automatically.
+              Set any amount to <strong>₹0</strong> to skip that customer — no record is created and their week number stays pending.
               Customers who already paid for this business week will be safely skipped.
             </p>
           </div>
@@ -560,19 +759,21 @@ export function RecordWholeWeekModal({
             variant="primary"
             onClick={handleConfirm}
             isLoading={isSubmitting}
-            disabled={isPreviewLoading || eligibleCount === 0}
+            disabled={isPreviewLoading || (eligibleCount === 0) || (payingCount === 0 && eligibleCount > 0)}
             className="min-h-[44px] flex-1 sm:flex-initial px-6 font-semibold shadow-md bg-emerald-600 hover:bg-emerald-700 text-white"
             leftIcon={<Zap className="w-4 h-4" />}
           >
             {isSubmitting
               ? (language === 'ta' ? 'பதிவு செய்கிறது...' : 'Recording...')
+              : payingCount === 0 && eligibleCount > 0
+              ? 'All Members Set to ₹0'
               : eligibleCount === 0
               ? (language === 'ta' ? 'அனைத்தும் ஏற்கனவே பதிவு செய்யப்பட்டன' : 'All Already Recorded')
               : dayFilter === 'sunday'
-              ? (language === 'ta' ? `ஞாயிறு வசூலை பதிவு செய் (${formatCurrency(totalPendingAmountNum)})` : `Record Sunday Collections (${formatCurrency(totalPendingAmountNum)})`)
+              ? (language === 'ta' ? `ஞாயிறு வசூலை பதிவு செய் (${formatCurrency(effectiveTotal)})` : `Record Sunday Collections (${formatCurrency(effectiveTotal)})`)
               : dayFilter === 'monday'
-              ? (language === 'ta' ? `திங்கள் வசூலை பதிவு செய் (${formatCurrency(totalPendingAmountNum)})` : `Record Monday Collections (${formatCurrency(totalPendingAmountNum)})`)
-              : (language === 'ta' ? `முழு வார வசூலை பதிவு செய் (${formatCurrency(totalPendingAmountNum)})` : `Record Week Collections (${formatCurrency(totalPendingAmountNum)})`)}
+              ? (language === 'ta' ? `திங்கள் வசூலை பதிவு செய் (${formatCurrency(effectiveTotal)})` : `Record Monday Collections (${formatCurrency(effectiveTotal)})`)
+              : (language === 'ta' ? `முழு வார வசூலை பதிவு செய் (${formatCurrency(effectiveTotal)})` : `Record Week Collections (${formatCurrency(effectiveTotal)})`)}
           </Button>
         </div>
       </div>

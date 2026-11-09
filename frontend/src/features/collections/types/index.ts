@@ -105,6 +105,16 @@ export interface RecordWeekGroupBreakdown {
   pending_amount: number | string;
 }
 
+export interface EligibleMemberPreview {
+  member_id: string;
+  member_name: string;
+  member_code?: string | null;
+  group_id: string;
+  group_name: string;
+  location?: string | null;
+  weekly_installment: number | string;
+}
+
 export interface RecordWeekPreviewResponse {
   business_week: number;
   target_date: string;
@@ -117,6 +127,7 @@ export interface RecordWeekPreviewResponse {
   total_pending_amount: number | string;
   total_already_paid_amount: number | string;
   groups: RecordWeekGroupBreakdown[];
+  eligible_members: EligibleMemberPreview[];
 }
 
 export interface RecordWeekRequest {
@@ -125,6 +136,8 @@ export interface RecordWeekRequest {
   collector_id?: string;
   group_ids?: string[];
   remarks?: string;
+  /** Per-member amount overrides. A value of 0 means skip that member (no record created). */
+  member_overrides?: Record<string, number>;
 }
 
 export interface RecordWeekResponse {
@@ -133,5 +146,6 @@ export interface RecordWeekResponse {
   total_recorded: number;
   total_amount: number | string;
   skipped_count: number;
+  zero_payment_count?: number;
   errors?: string[];
 }

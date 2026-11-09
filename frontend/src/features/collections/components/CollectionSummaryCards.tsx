@@ -20,6 +20,7 @@ export function CollectionSummaryCards({
   const weeklyExpected = Number(weeklySummary?.total_expected || 0);
   const weeklyCollected = Number(weeklySummary?.total_collected || 0);
   const weeklyPending = Number(weeklySummary?.total_pending || 0);
+  const groupsCount = weeklySummary?.groups_summary?.length ?? 0;
 
   const rawWeeklyProgress =
     weeklyExpected > 0 ? (weeklyCollected / weeklyExpected) * 100 : 0;
@@ -38,7 +39,7 @@ export function CollectionSummaryCards({
               {t('dashboard.weeklyExpected')}
             </span>
             <span className="text-[10px] text-blue-700 font-semibold block truncate">
-              {selectedGroupName || (language === 'ta' ? `அனைத்து ${weeklySummary?.groups_summary?.length || 33} குழுக்கள்` : `All ${weeklySummary?.groups_summary?.length || 33} Groups`)}
+              {selectedGroupName || (language === 'ta' ? `அனைத்து ${groupsCount} குழுக்கள்` : `All ${groupsCount} Groups`)}
             </span>
           </div>
           <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
@@ -72,7 +73,7 @@ export function CollectionSummaryCards({
           <p className="text-xs text-secondary-500 mt-0.5 truncate">
             {selectedGroupName
               ? (language === 'ta' ? `${selectedGroupName} குழுவிற்கு` : `For ${selectedGroupName}`)
-              : (language === 'ta' ? `${weeklySummary?.groups_summary?.length || 33} செயலில் உள்ள குழுக்களில்` : `Across ${weeklySummary?.groups_summary?.length || 33} active groups`)}
+              : (language === 'ta' ? `${groupsCount} செயலில் உள்ள குழுக்களில்` : `Across ${groupsCount} active groups`)}
           </p>
         </div>
       </Card>

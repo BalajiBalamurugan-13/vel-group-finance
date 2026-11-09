@@ -338,15 +338,21 @@ export function RecordPaymentModal({
     }
 
     const items: CollectionCreate[] = [];
+    const skippedNames: string[] = [];
     for (const m of checkedMembers) {
       const amount = Number(memberAmounts[m.id]);
-      if (isNaN(amount) || amount <= 0) {
+      if (isNaN(amount) || amount < 0) {
         setErrorMessage(
           language === 'ta'
             ? `${m.member_name} உறுப்பினருக்கான தவணைத் தொகை தவறானது.`
             : `Invalid installment amount for member ${m.member_name}.`
         );
         return;
+      }
+      // ₹0 means the member did not pay this week — skip without creating a record.
+      if (amount === 0) {
+        skippedNames.push(m.member_name);
+        continue;
       }
       const week = Number(memberWeeks[m.id]) || (m.weeks_paid || 0) + 1;
       items.push({
@@ -358,14 +364,28 @@ export function RecordPaymentModal({
       });
     }
 
+    if (items.length === 0) {
+      setErrorMessage(
+        language === 'ta'
+          ? 'அனைத்து உறுப்பினர்களும் ₹0 — எந்த வசூலும் பதிவு செய்யப்படவில்லை.'
+          : 'All selected members have ₹0 — no payments recorded.'
+      );
+      return;
+    }
+
     try {
       const result = await recordBulkMutation.mutateAsync(items);
 
-      if (result.errors && result.errors.length > 0) {
+      const allWarnings: string[] = [...(result.errors || [])];
+      if (skippedNames.length > 0) {
+        allWarnings.push(`${skippedNames.length} member(s) set to ₹0 and skipped: ${skippedNames.join(', ')}`);
+      }
+
+      if (allWarnings.length > 0) {
         setWarningMessage(
           language === 'ta'
-            ? `${result.total_recorded} வசூல்கள் பதிவு செய்யப்பட்டன. விடுபட்டவை: ${result.errors.join(', ')}`
-            : `Recorded ${result.total_recorded} payments. Skipped: ${result.errors.join(', ')}`
+            ? `${result.total_recorded} வசூல்கள் பதிவு செய்யப்பட்டன. விடுபட்டவை: ${allWarnings.join(', ')}`
+            : `Recorded ${result.total_recorded} payments. ${allWarnings.join(' | ')}`
         );
       }
 
@@ -798,7 +818,7 @@ export function RecordPaymentModal({
                             <input
                               type="number"
                               step="10"
-                              min={1}
+                              min={0}
                               value={currentAmt}
                               disabled={!isChecked || isCompleted}
                               onChange={(e) => updateMemberAmount(member.id, e.target.value)}
