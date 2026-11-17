@@ -29,22 +29,17 @@ interface RecordWholeWeekModalProps {
   onSuccess: (result: RecordWeekResponse) => void;
 }
 
-export type CollectionDayFilter = 'all' | 'sunday' | 'monday';
+// 0=Sunday, 1=Monday, ..., 6=Saturday (matches JS getDay())
+export type CollectionDayFilter = 'all' | number;
 
-// Helpers for quick date selection
-function getNearestSunday(): string {
-  const d = new Date();
-  const day = d.getDay(); // 0 is Sunday
-  const diff = day === 0 ? 0 : -day; // Prioritize this week's Sunday
-  d.setDate(d.getDate() + diff);
-  return d.toISOString().split('T')[0];
-}
+const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] as const;
+const DAY_NAMES_TA = ['ஞாயிறு', 'திங்கள்', 'செவ்வாய்', 'புதன்', 'வியாழன்', 'வெள்ளி', 'சனி'] as const;
 
-function getNearestMonday(): string {
+/** Returns the nearest (past or current) occurrence of the given weekday (0=Sun..6=Sat). */
+function getNearestWeekday(targetDow: number): string {
   const d = new Date();
-  const day = d.getDay();
-  // If today is Sunday (0), Monday is +1; if today is Monday (1), diff is 0
-  const diff = day === 0 ? 1 : 1 - day;
+  const today = d.getDay();
+  const diff = today >= targetDow ? -(today - targetDow) : -(7 - targetDow + today);
   d.setDate(d.getDate() + diff);
   return d.toISOString().split('T')[0];
 }
@@ -80,9 +75,9 @@ export function RecordWholeWeekModal({
   onSuccess,
 }: RecordWholeWeekModalProps) {
   const { language } = useLanguage();
-  // Day of week selection state: 'all' | 'sunday' | 'monday'
+  // Day of week selection state: 'all' | 0 (Sun) | 1 (Mon) | 2 (Tue) | ... | 6 (Sat)
   const [dayFilter, setDayFilter] = useState<CollectionDayFilter>('all');
-  const [selectedDate, setSelectedDate] = useState<string>(getNearestSunday);
+  const [selectedDate, setSelectedDate] = useState<string>(getToday);
   const [remarks, setRemarks] = useState<string>('');
   const [showGroupsBreakdown, setShowGroupsBreakdown] = useState<boolean>(false);
   const [showMemberList, setShowMemberList] = useState<boolean>(false);
@@ -94,19 +89,26 @@ export function RecordWholeWeekModal({
   // Fetch all active groups to allow day-based filtering
   const { data: allGroups = [] } = useGroups({ status: 'Active' });
 
-  const sundayGroups = useMemo(() => {
-    return (allGroups || []).filter((g) => getGroupDayOfWeek(g) === 0);
+  /** Groups that collect on a given day of week (0=Sun..6=Sat). */
+  const groupsByDay = useMemo(() => {
+    const map: Record<number, typeof allGroups> = {};
+    for (const g of allGroups) {
+      const dow = getGroupDayOfWeek(g);
+      if (!map[dow]) map[dow] = [];
+      map[dow].push(g);
+    }
+    return map;
   }, [allGroups]);
 
-  const mondayGroups = useMemo(() => {
-    return (allGroups || []).filter((g) => getGroupDayOfWeek(g) === 1);
-  }, [allGroups]);
+  /** Days that actually have groups, in Sun→Sat order. */
+  const activeDays = useMemo(() => {
+    return [0, 1, 2, 3, 4, 5, 6].filter((d) => (groupsByDay[d]?.length ?? 0) > 0);
+  }, [groupsByDay]);
 
   const filteredGroupIds = useMemo(() => {
-    if (dayFilter === 'sunday') return sundayGroups.map((g) => g.id);
-    if (dayFilter === 'monday') return mondayGroups.map((g) => g.id);
-    return undefined; // All groups
-  }, [dayFilter, sundayGroups, mondayGroups]);
+    if (dayFilter === 'all') return undefined; // All groups
+    return (groupsByDay[dayFilter as number] ?? []).map((g) => g.id);
+  }, [dayFilter, groupsByDay]);
 
   // Lock body scroll while modal is open
   useEffect(() => {
@@ -163,10 +165,11 @@ export function RecordWholeWeekModal({
 
   const handleDayFilterChange = (filter: CollectionDayFilter) => {
     setDayFilter(filter);
-    if (filter === 'sunday') {
-      setSelectedDate(getNearestSunday());
-    } else if (filter === 'monday') {
-      setSelectedDate(getNearestMonday());
+    if (filter === 'all') {
+      // Keep current date — user can manually choose
+    } else {
+      // Jump to the nearest occurrence of that weekday
+      setSelectedDate(getNearestWeekday(filter as number));
     }
   };
 
@@ -223,8 +226,8 @@ export function RecordWholeWeekModal({
     setErrorMessage(null);
 
     const eligibleCount = preview.eligible_members_count;
+    const dayName = dayFilter === 'all' ? 'the week' : DAY_NAMES[dayFilter as number];
     if (eligibleCount === 0) {
-      const dayName = dayFilter === 'sunday' ? 'Sunday' : dayFilter === 'monday' ? 'Monday' : 'the week';
       setErrorMessage(
         `All active members for ${dayName} have already paid their installments for Business Week ${preview.business_week}.`
       );
@@ -247,7 +250,7 @@ export function RecordWholeWeekModal({
     }
 
     try {
-      const dayLabel = dayFilter === 'sunday' ? 'Sunday' : dayFilter === 'monday' ? 'Monday' : '';
+      const dayLabel = dayFilter === 'all' ? '' : DAY_NAMES[dayFilter as number];
       const res = await recordWholeWeek({
         payment_date: selectedDate,
         business_week: preview.business_week,
@@ -329,7 +332,7 @@ export function RecordWholeWeekModal({
             </div>
           )}
 
-          {/* Collection Day Filter Tabs */}
+          {/* Collection Day Filter Tabs — dynamic, one tab per active weekday */}
           <div className="rounded-xl border border-border bg-surface p-3 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold uppercase tracking-wider text-secondary-600">
@@ -338,70 +341,56 @@ export function RecordWholeWeekModal({
               <span className="text-xs text-secondary-500 font-medium">
                 {dayFilter === 'all'
                   ? (language === 'ta' ? `அனைத்து ${allGroups.length} குழுக்கள்` : `All ${allGroups.length} Active Groups`)
-                  : dayFilter === 'sunday'
-                  ? (language === 'ta' ? `${sundayGroups.length} ஞாயிறு குழுக்கள்` : `${sundayGroups.length} Sunday Groups`)
-                  : (language === 'ta' ? `${mondayGroups.length} திங்கள் குழுக்கள்` : `${mondayGroups.length} Monday Groups`)}
+                  : `${(groupsByDay[dayFilter as number] ?? []).length} ${language === 'ta' ? DAY_NAMES_TA[dayFilter as number] + ' குழுக்கள்' : DAY_NAMES[dayFilter as number] + ' Groups'}`}
               </span>
             </div>
 
-            <div className="grid grid-cols-3 gap-2">
+            {/* Dynamic grid: "All Groups" + one button per active day */}
+            <div className={`grid gap-2`} style={{ gridTemplateColumns: `repeat(${Math.min(4, 1 + activeDays.length)}, minmax(0,1fr))` }}>
+              {/* All Groups tab */}
               <button
                 type="button"
                 onClick={() => handleDayFilterChange('all')}
                 disabled={isSubmitting}
                 className={cn(
-                  'flex flex-col items-center justify-center py-2 px-2 rounded-lg border text-xs font-semibold transition-all',
+                  'flex flex-col items-center justify-center py-2 px-1 rounded-lg border text-xs font-semibold transition-all',
                   dayFilter === 'all'
                     ? 'bg-primary-50 border-primary-500 text-primary-700 shadow-xs ring-1 ring-primary-500'
                     : 'bg-secondary-50/70 border-border text-secondary-700 hover:bg-secondary-100'
                 )}
               >
-                <span>{language === 'ta' ? 'அனைத்து குழுக்கள்' : 'All Groups'}</span>
+                <span className="text-center leading-tight">{language === 'ta' ? 'அனைத்து குழுக்கள்' : 'All Groups'}</span>
                 <span className="text-[11px] font-normal text-secondary-500 mt-0.5">
                   {allGroups.length} {language === 'ta' ? 'குழுக்கள்' : 'groups'}
                 </span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => handleDayFilterChange('sunday')}
-                disabled={isSubmitting}
-                className={cn(
-                  'flex flex-col items-center justify-center py-2 px-2 rounded-lg border text-xs font-semibold transition-all',
-                  dayFilter === 'sunday'
-                    ? 'bg-emerald-50 border-emerald-500 text-emerald-800 shadow-xs ring-1 ring-emerald-500'
-                    : 'bg-secondary-50/70 border-border text-secondary-700 hover:bg-secondary-100'
-                )}
-              >
-                <span>{language === 'ta' ? 'ஞாயிறு' : 'Sunday (ஞாயிறு)'}</span>
-                <span className="text-[11px] font-normal text-secondary-500 mt-0.5">
-                  {sundayGroups.length} {language === 'ta' ? 'குழுக்கள்' : 'groups'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleDayFilterChange('monday')}
-                disabled={isSubmitting}
-                className={cn(
-                  'flex flex-col items-center justify-center py-2 px-2 rounded-lg border text-xs font-semibold transition-all',
-                  dayFilter === 'monday'
-                    ? 'bg-indigo-50 border-indigo-500 text-indigo-800 shadow-xs ring-1 ring-indigo-500'
-                    : 'bg-secondary-50/70 border-border text-secondary-700 hover:bg-secondary-100'
-                )}
-              >
-                <span>{language === 'ta' ? 'திங்கள்' : 'Monday (திங்கள்)'}</span>
-                <span className="text-[11px] font-normal text-secondary-500 mt-0.5">
-                  {mondayGroups.length} {language === 'ta' ? 'குழுக்கள்' : 'groups'}
-                </span>
-              </button>
+              {/* One tab per weekday that has groups */}
+              {activeDays.map((dow) => {
+                const isActive = dayFilter === dow;
+                const count = groupsByDay[dow]?.length ?? 0;
+                const name = language === 'ta' ? DAY_NAMES_TA[dow] : DAY_NAMES[dow];
+                return (
+                  <button
+                    key={dow}
+                    type="button"
+                    onClick={() => handleDayFilterChange(dow)}
+                    disabled={isSubmitting}
+                    className={cn(
+                      'flex flex-col items-center justify-center py-2 px-1 rounded-lg border text-xs font-semibold transition-all',
+                      isActive
+                        ? 'bg-emerald-50 border-emerald-500 text-emerald-800 shadow-xs ring-1 ring-emerald-500'
+                        : 'bg-secondary-50/70 border-border text-secondary-700 hover:bg-secondary-100'
+                    )}
+                  >
+                    <span className="text-center leading-tight">{name}</span>
+                    <span className="text-[11px] font-normal text-secondary-500 mt-0.5">
+                      {count} {language === 'ta' ? 'குழுக்கள்' : 'groups'}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
-
-            {dayFilter === 'monday' && mondayGroups.length === 0 && (
-              <p className="text-[11px] text-amber-700 bg-amber-50 rounded-lg p-2 border border-amber-200">
-                Tip: No Monday groups created yet. Upcoming groups configured with Monday start date will automatically appear here for 1-click collection!
-              </p>
-            )}
           </div>
 
           {/* Date Picker & Quick Day Chips */}
@@ -429,32 +418,27 @@ export function RecordWholeWeekModal({
                 className="flex-1 rounded-lg border border-border bg-surface px-3 py-2 text-sm text-secondary-900 shadow-xs focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
               />
 
-              {/* Quick Date Switcher Chips */}
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => handleDayFilterChange('sunday')}
-                  className={cn(
-                    'px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors',
-                    dayFilter === 'sunday' || selectedDate === getNearestSunday()
-                      ? 'bg-primary-600 text-white border-primary-600 shadow-xs'
-                      : 'bg-surface text-secondary-700 border-border hover:bg-secondary-100'
-                  )}
-                >
-                  Sunday
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleDayFilterChange('monday')}
-                  className={cn(
-                    'px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors',
-                    dayFilter === 'monday' || selectedDate === getNearestMonday()
-                      ? 'bg-primary-600 text-white border-primary-600 shadow-xs'
-                      : 'bg-surface text-secondary-700 border-border hover:bg-secondary-100'
-                  )}
-                >
-                  Monday
-                </button>
+              {/* Quick Date Switcher Chips — one per active weekday + Today */}
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {activeDays.map((dow) => {
+                  const nearestDate = getNearestWeekday(dow);
+                  const isSelected = dayFilter === dow || selectedDate === nearestDate;
+                  return (
+                    <button
+                      key={dow}
+                      type="button"
+                      onClick={() => handleDayFilterChange(dow)}
+                      className={cn(
+                        'px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors',
+                        isSelected
+                          ? 'bg-primary-600 text-white border-primary-600 shadow-xs'
+                          : 'bg-surface text-secondary-700 border-border hover:bg-secondary-100'
+                      )}
+                    >
+                      {language === 'ta' ? DAY_NAMES_TA[dow] : DAY_NAMES[dow]}
+                    </button>
+                  );
+                })}
                 <button
                   type="button"
                   onClick={() => setSelectedDate(getToday())}
@@ -769,11 +753,11 @@ export function RecordWholeWeekModal({
               ? 'All Members Set to ₹0'
               : eligibleCount === 0
               ? (language === 'ta' ? 'அனைத்தும் ஏற்கனவே பதிவு செய்யப்பட்டன' : 'All Already Recorded')
-              : dayFilter === 'sunday'
-              ? (language === 'ta' ? `ஞாயிறு வசூலை பதிவு செய் (${formatCurrency(effectiveTotal)})` : `Record Sunday Collections (${formatCurrency(effectiveTotal)})`)
-              : dayFilter === 'monday'
-              ? (language === 'ta' ? `திங்கள் வசூலை பதிவு செய் (${formatCurrency(effectiveTotal)})` : `Record Monday Collections (${formatCurrency(effectiveTotal)})`)
-              : (language === 'ta' ? `முழு வார வசூலை பதிவு செய் (${formatCurrency(effectiveTotal)})` : `Record Week Collections (${formatCurrency(effectiveTotal)})`)}
+              : dayFilter === 'all'
+              ? (language === 'ta' ? `முழு வார வசூலை பதிவு செய் (${formatCurrency(effectiveTotal)})` : `Record Week Collections (${formatCurrency(effectiveTotal)})`)
+              : (language === 'ta'
+                  ? `${DAY_NAMES_TA[dayFilter as number]} வசூலை பதிவு செய் (${formatCurrency(effectiveTotal)})`
+                  : `Record ${DAY_NAMES[dayFilter as number]} Collections (${formatCurrency(effectiveTotal)})`)}
           </Button>
         </div>
       </div>

@@ -51,7 +51,9 @@ export function useWeeklyCollectionSummary(groupId?: string, enabled: boolean = 
     queryKey: [...COLLECTIONS_QUERY_KEY, 'weekly', groupId || 'All'],
     queryFn: () => collectionApi.getWeeklySummary(groupId),
     enabled,
-    staleTime: 30_000,
+    // staleTime: 0 ensures the weekly summary is always refetched on mount so the
+    // dashboard never shows stale data from a previous session / business week.
+    staleTime: 0,
   });
 }
 
@@ -89,7 +91,6 @@ export function useRecordCollection() {
       // Invalidate active collections, members, groups, and dashboard in background (non-blocking)
       queryClient.invalidateQueries({ queryKey: COLLECTIONS_QUERY_KEY });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-      queryClient.invalidateQueries({ queryKey: ['weekly-collection-summary'] });
       queryClient.invalidateQueries({ queryKey: ['members'] });
       queryClient.invalidateQueries({ queryKey: ['groups'] });
       queryClient.invalidateQueries({ queryKey: ['profit'] });
@@ -134,7 +135,6 @@ export function useRecordBulkCollections() {
       // Invalidate in background for fast modal completion (<500ms)
       queryClient.invalidateQueries({ queryKey: COLLECTIONS_QUERY_KEY });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-      queryClient.invalidateQueries({ queryKey: ['weekly-collection-summary'] });
       queryClient.invalidateQueries({ queryKey: ['members'] });
       queryClient.invalidateQueries({ queryKey: ['groups'] });
       queryClient.invalidateQueries({ queryKey: ['profit'] });
@@ -165,7 +165,6 @@ export function useRecordWholeWeek() {
       // skipped (₹0 override) and incrementing their weeks_paid would be incorrect.
       queryClient.invalidateQueries({ queryKey: COLLECTIONS_QUERY_KEY });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-      queryClient.invalidateQueries({ queryKey: ['weekly-collection-summary'] });
       queryClient.invalidateQueries({ queryKey: ['members'] });
       queryClient.invalidateQueries({ queryKey: ['groups'] });
       queryClient.invalidateQueries({ queryKey: ['record-week-preview'] });
@@ -184,7 +183,6 @@ export function useUpdateCollection() {
       queryClient.invalidateQueries({ queryKey: COLLECTIONS_QUERY_KEY });
       queryClient.invalidateQueries({ queryKey: [...COLLECTIONS_QUERY_KEY, variables.id] });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-      queryClient.invalidateQueries({ queryKey: ['weekly-collection-summary'] });
       queryClient.invalidateQueries({ queryKey: ['members'] });
       queryClient.invalidateQueries({ queryKey: ['groups'] });
       queryClient.invalidateQueries({ queryKey: ['profit'] });
@@ -200,7 +198,6 @@ export function useDeleteCollection() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: COLLECTIONS_QUERY_KEY });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
-      queryClient.invalidateQueries({ queryKey: ['weekly-collection-summary'] });
       queryClient.invalidateQueries({ queryKey: ['members'] });
       queryClient.invalidateQueries({ queryKey: ['groups'] });
       queryClient.invalidateQueries({ queryKey: ['profit'] });

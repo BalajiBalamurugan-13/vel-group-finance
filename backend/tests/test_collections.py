@@ -911,3 +911,172 @@ def test_record_whole_week_endpoint(client, mock_service):
     assert float(data["data"]["total_amount"]) == 116240.0
 
 
+
+
+class TestWeeklySummaryPaymentDateCalculation:
+    """
+    Tests for the weekly-collected calculation fix.
+
+    Root cause: get_weekly_summary() previously used
+        week_number == group_relative_week
+    to identify this-week paid records. But week_number is stored as the
+    global business week, not the group-relative week. For groups that did not
+    start on the business-start date (Aug 9, 2026), these two diverge.
+
+    Fix: filter by payment_date falling within the current business week's
+    Sunday–Saturday range instead of matching week_number.
+    """
+
+    def test_weekly_collected_uses_payment_date_not_week_number(self, mock_db):
+        """
+        A group that started later (not on the business-start date) must have
+        its paid collection counted when the payment_date is in the current
+        business week, even though week_number != group-relative week.
+
+        Setup:
+        - Group started 4 weeks after the business started.
+        - Today is 5 group-relative weeks in => group_relative_week = 5.
+        - The collection was recorded with week_number = get_business_week(payment_date),
+          which is global business week 9 (not 5).
+        - payment_date falls in the current business week.
+        - Expected: the payment IS counted in this week's collected total.
+        """
+        from app.core.business_week import get_business_week, get_week_date_range
+
+        today = date.today()
+        curr_bw = get_business_week(today)
+        week_start, week_end = get_week_date_range(curr_bw)
+
+        # Group started several weeks before today, but not on the business start
+        # Use a start date that makes group_relative_week != curr_bw
+        group_start = week_start - timedelta(weeks=4)  # 4 weeks before this week's Sunday
+
+        # group_relative_week = ((today - group_start).days // 7) + 1
+        group_rel_week = ((today - group_start).days // 7) + 1
+        # curr_bw is typically > group_rel_week for recent groups
+        assert group_rel_week != curr_bw, (
+            f"Test setup error: group_rel_week ({group_rel_week}) == curr_bw ({curr_bw}). "
+            "Adjust group_start."
+        )
+
+        service = CollectionService(mock_db)
+
+        group_id = str(uuid4())
+        groups = [{
+            "id": group_id,
+            "group_name": "Test Later Group",
+            "location": "TKM",
+            "start_date": group_start.isoformat(),
+            "weekly_installment": None,
+            "scheme": {
+                "weekly_installment": "760.00",
+                "total_weeks": 20,
+            },
+        }]
+
+        active_members = [{"id": str(uuid4())} for _ in range(5)]  # 5 members, expected = 3800
+
+        # Payment recorded with global business week number, payment_date in current week
+        payment_date_in_week = week_start.isoformat()  # Sunday of current week
+        colls = [{
+            "group_id": group_id,
+            "amount_paid": "760.00",
+            "week_number": curr_bw,       # global business week (correct)
+            "payment_date": payment_date_in_week,
+        }]
+
+        def table_router(table_name):
+            mock_tbl = MagicMock()
+            if table_name == "groups":
+                mock_tbl.select.return_value.eq.return_value.execute.return_value.data = groups
+            elif table_name == "members":
+                mock_tbl.select.return_value.in_.return_value.eq.return_value.execute.return_value.data = active_members
+                mock_tbl.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = active_members
+            elif table_name == "collections":
+                # Bulk paginated fetch
+                page_mock = MagicMock()
+                page_mock.data = colls
+                mock_tbl.select.return_value.in_.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value = page_mock
+                # Fallback per-group fetch
+                mock_tbl.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = colls
+            return mock_tbl
+
+        mock_db.table.side_effect = table_router
+
+        summary = service.get_weekly_summary()
+
+        # With the fix (payment_date filter): payment IS counted
+        assert summary["total_expected"] == Decimal("3800.00"), (
+            f"Expected 3800, got {summary['total_expected']}"
+        )
+        assert summary["total_collected"] == Decimal("760.00"), (
+            f"With payment_date fix, 1 payment of 760 should be counted. "
+            f"Got {summary['total_collected']}"
+        )
+        assert summary["total_pending"] == Decimal("3040.00"), (
+            f"Pending should be 3800-760=3040, got {summary['total_pending']}"
+        )
+
+    def test_weekly_collected_excludes_payment_outside_current_week(self, mock_db):
+        """
+        A payment with payment_date in a PREVIOUS business week must NOT be
+        counted in this week's collected total, regardless of week_number.
+        """
+        from app.core.business_week import get_business_week, get_week_date_range
+
+        today = date.today()
+        curr_bw = get_business_week(today)
+        week_start, _week_end = get_week_date_range(curr_bw)
+
+        # Payment was made last week
+        last_week_date = (week_start - timedelta(days=1)).isoformat()  # Saturday of last week
+
+        service = CollectionService(mock_db)
+
+        group_id = str(uuid4())
+        group_start = week_start - timedelta(weeks=2)
+        groups = [{
+            "id": group_id,
+            "group_name": "Test Group",
+            "location": "TKM",
+            "start_date": group_start.isoformat(),
+            "weekly_installment": None,
+            "scheme": {
+                "weekly_installment": "760.00",
+                "total_weeks": 18,
+            },
+        }]
+
+        active_members = [{"id": str(uuid4())} for _ in range(3)]
+
+        colls = [{
+            "group_id": group_id,
+            "amount_paid": "760.00",
+            "week_number": curr_bw - 1,     # previous business week
+            "payment_date": last_week_date,  # payment_date in last week
+        }]
+
+        def table_router(table_name):
+            mock_tbl = MagicMock()
+            if table_name == "groups":
+                mock_tbl.select.return_value.eq.return_value.execute.return_value.data = groups
+            elif table_name == "members":
+                mock_tbl.select.return_value.in_.return_value.eq.return_value.execute.return_value.data = active_members
+                mock_tbl.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = active_members
+            elif table_name == "collections":
+                page_mock = MagicMock()
+                page_mock.data = colls
+                mock_tbl.select.return_value.in_.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value = page_mock
+                mock_tbl.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = colls
+            return mock_tbl
+
+        mock_db.table.side_effect = table_router
+
+        summary = service.get_weekly_summary()
+
+        # Last week's payment must NOT appear in this week's collected
+        assert summary["total_collected"] == Decimal("0.00"), (
+            f"Previous week's payment must not count in this week. Got {summary['total_collected']}"
+        )
+        assert summary["total_expected"] == Decimal("2280.00")   # 3 × 760
+        assert summary["total_pending"] == Decimal("2280.00")    # none collected this week

@@ -864,14 +864,15 @@ class CollectionService:
                 weekly_pending = Decimal("0.00")
                 weekly_progress = 0.0
             else:
-                if group_start:
-                    current_week = min(total_weeks, max(1, ((today - group_start).days // 7) + 1))
-                else:
-                    current_week = 1
-
                 # Current Week Expected: active_members * weekly_installment
                 weekly_expected = weekly_inst * Decimal(active_count)
-                this_week_paid = [c for c in all_paid if int(c.get("week_number", 0)) == current_week]
+                # Filter collected by payment_date falling within the current business week.
+                # week_number is stored as the global business week (not group-relative), so
+                # filtering by payment_date is the only reliable cross-group approach.
+                this_week_paid = [
+                    c for c in all_paid
+                    if c.get("payment_date") and week_start <= date.fromisoformat(str(c["payment_date"])[:10]) <= week_end
+                ]
                 weekly_collected = sum(
                     (Decimal(str(c["amount_paid"])) for c in this_week_paid),
                     Decimal("0.00"),
