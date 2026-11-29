@@ -27,14 +27,16 @@ export function MemberCard({
   placeLookup = new Map(),
 }: MemberCardProps) {
   const { language } = useLanguage();
-  const loanAmount = Number(member.loan_amount || 0);
   const weeklyInstallment = Number(member.weekly_installment || 0);
   const immediateCollection = Number(member.immediate_collection || 0);
 
   // Repayment progress — from backend bulk query (same source as MemberDetailsModal)
   const weeksPaid = member.weeks_paid ?? 0;
-  const totalWeeks =
-    weeklyInstallment > 0 ? Math.round(loanAmount / weeklyInstallment) : 0;
+  const totalWeeks = Number(
+    member.total_weeks ||
+    (member as any).group?.scheme?.total_weeks ||
+    18
+  );
   const progressPct =
     totalWeeks > 0 ? Math.min((weeksPaid / totalWeeks) * 100, 100) : 0;
 
@@ -131,19 +133,21 @@ export function MemberCard({
 
         {/* ── Repayment Progress ─────────────────────────────────────────── */}
         <div className="px-4 py-2">
-          {member.status === 'Active' && totalWeeks > 0 ? (
+          {totalWeeks > 0 && (member.status === 'Active' || member.status === 'Completed') ? (
             <div>
               <div className="flex items-center justify-between text-[10px] font-medium mb-1">
                 <span className="text-secondary-400 uppercase tracking-wider font-semibold">
                   {language === 'ta' ? 'திருப்பிச் செலுத்தும் முன்னேற்றம்' : 'Repayment Progress'}
                 </span>
-                <span className="text-secondary-700 tabular-nums font-semibold">
+                <span className={`tabular-nums font-semibold ${
+                  member.status === 'Completed' ? 'text-emerald-700 font-bold' : 'text-secondary-700'
+                }`}>
                   {weeksPaid} / {totalWeeks} {language === 'ta' ? 'வாரங்கள்' : 'wks'} ({Math.round(progressPct)}%)
                 </span>
               </div>
               <div className="vel-progress-bar h-1.5">
                 <div
-                  className="vel-progress-bar-fill"
+                  className={`vel-progress-bar-fill ${member.status === 'Completed' ? '!bg-emerald-500' : ''}`}
                   style={{ width: `${progressPct}%` }}
                 />
               </div>

@@ -310,7 +310,7 @@ export const translations = {
     'places.resetDefault': 'Reset Route',
 
     // ── Sunday Collection Sheet ───────────────────────────────────────────────
-    'sheet.title': 'Sunday Collection Sheet',
+    'sheet.title': 'Collection Sheet',
     'sheet.subtitle': 'Compact printable sheet organized along the collection route',
     'sheet.printPdf': 'Print / Save as PDF',
     'sheet.targetDate': 'Collection Date',
@@ -387,7 +387,7 @@ export const translations = {
     'nav.menu': 'பட்டி',
     'nav.loanRisk': 'கடன் அபாயம்',
     'nav.places': 'இடங்கள் / வழித்தடம்',
-    'nav.collectionSheet': 'ஞாயிறு வசூல் பட்டியல்',
+    'nav.collectionSheet': 'வசூல் பட்டியல்',
     'nav.reports': 'அறிக்கைகள்',
     'nav.schemes': 'திட்டங்கள்',
     'nav.settings': 'அமைப்புகள்',
@@ -680,7 +680,7 @@ export const translations = {
     'places.resetDefault': 'இயல்புநிலைக்கு மீட்டமை',
 
     // ── Sunday Collection Sheet ───────────────────────────────────────────────
-    'sheet.title': 'ஞாயிறு வசூல் பட்டியல்',
+    'sheet.title': 'வசூல் பட்டியல்',
     'sheet.subtitle': 'வரிசைப்படுத்தப்பட்ட கச்சிதமான அச்சுப் பட்டியல்',
     'sheet.printPdf': 'அச்சிடு / PDF சேமிக்க',
     'sheet.targetDate': 'வசூல் தேதி',

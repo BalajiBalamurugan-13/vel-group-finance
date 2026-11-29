@@ -1,4 +1,5 @@
 import logging
+import threading
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Optional
@@ -25,6 +26,9 @@ from app.schemas.collection import (
 from app.services.dashboard_service import invalidate_dashboard_cache
 
 logger = logging.getLogger(__name__)
+
+# Concurrency mutex: serializes bulk collection recording to prevent race conditions & duplicates
+_bulk_recording_lock = threading.Lock()
 
 
 def _fetch_all_paginated(
@@ -162,6 +166,11 @@ class CollectionService:
                 status_code=400,
                 detail="Cannot collect payments for a closed member account.",
             )
+        if member["status"] == "Completed":
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot collect payments for a completed member loan.",
+            )
 
         group = member.get("group")
         if not group:
@@ -189,6 +198,11 @@ class CollectionService:
             )
 
         loan_cycle = cycle_res.data[0]
+        if loan_cycle.get("status") == "Completed":
+            raise HTTPException(
+                status_code=400,
+                detail="Loan cycle for this member is already completed.",
+            )
         scheme = loan_cycle.get("scheme") or group.get("scheme")
         if not scheme:
             raise HTTPException(status_code=404, detail="Loan scheme not found.")
@@ -283,13 +297,13 @@ class CollectionService:
     def record_bulk_collections(self, items: list[CollectionCreate]) -> dict:
         """
         Records a batch of collection payments rapidly using pre-fetching and batch inserts.
-        Eliminates N+1 database roundtrips:
-        1. Bulk-fetches members and their groups/schemes in 1 query.
-        2. Bulk-fetches active loan cycles for all members in 1 query.
-        3. Bulk-fetches existing payments to validate duplicates/sequential in memory in 1 query.
-        4. Inserts all valid collections in 1 batch insert.
-        5. Falls back to individual insertion if batch insert encounters an issue.
+        Protected by _bulk_recording_lock to prevent concurrent race conditions.
         """
+        with _bulk_recording_lock:
+            return self._record_bulk_collections_internal(items)
+
+    def _record_bulk_collections_internal(self, items: list[CollectionCreate]) -> dict:
+        """Internal implementation of record_bulk_collections."""
         if not items:
             return {"total_recorded": 0, "total_amount": 0.0, "collections": [], "errors": []}
 
@@ -419,12 +433,13 @@ class CollectionService:
                 })
                 valid_items.append((item, member, loan_cycle, total_weeks))
 
+            if errors:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Validation failed for batch recording: {'; '.join(errors[:3])}. No payments were saved.",
+                )
+
             if not insert_rows:
-                if errors:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Failed to record collections: {'; '.join(errors[:3])}",
-                    )
                 return {"total_recorded": 0, "total_amount": 0.0, "collections": [], "errors": []}
 
             # 6. Single Bulk Insert into collections
@@ -442,7 +457,7 @@ class CollectionService:
                     except Exception:
                         pass
 
-            total_amount = sum((Decimal(str(r["amount_paid"])) for r in insert_rows), Decimal("0.00"))
+            total_amount = sum((Decimal(str(r["amount_paid"])) for r in inserted_collections), Decimal("0.00"))
             enriched = self._enrich_collections_batch(inserted_collections)
 
             invalidate_dashboard_cache()
@@ -504,6 +519,19 @@ class CollectionService:
 
             if len(items) > 1:
                 time.sleep(0.15)
+
+        if errors and recorded:
+            # Atomic rollback: Do not leave partial collections
+            rec_ids = [r["id"] for r in recorded if r.get("id")]
+            if rec_ids:
+                try:
+                    self.db.table("collections").delete().in_("id", rec_ids).execute()
+                except Exception as rollback_err:
+                    logger.critical("Failed to rollback partial collections: %s", rollback_err)
+            raise HTTPException(
+                status_code=500,
+                detail=f"Batch recording failed: {'; '.join(errors[:3])}. All {len(rec_ids)} partial records were safely rolled back. No payments were saved.",
+            )
 
         if not recorded and errors:
             raise HTTPException(
@@ -638,17 +666,50 @@ class CollectionService:
     def delete_collection(self, collection_id: UUID) -> bool:
         """
         Deletes an erroneous collection record by ID and updates dashboard available cash.
+        If deleting this collection causes a Completed member/loan_cycle to drop below total_weeks,
+        reverts member and loan_cycle status back to Active.
         """
         existing = (
             self.db.table("collections")
-            .select("id")
+            .select("id, member_id, loan_cycle_id, payment_status")
             .eq("id", str(collection_id))
             .execute()
         )
         if not existing.data:
             raise HTTPException(status_code=404, detail="Collection record not found.")
 
+        row = existing.data[0]
+        member_id = row.get("member_id")
+        cycle_id = row.get("loan_cycle_id")
+
         self.db.table("collections").delete().eq("id", str(collection_id)).execute()
+
+        # If a Paid collection was deleted, check if member was marked Completed and should revert to Active
+        if row.get("payment_status") == "Paid" and member_id and cycle_id:
+            try:
+                cycle_res = (
+                    self.db.table("loan_cycles")
+                    .select("status, scheme:schemes(total_weeks)")
+                    .eq("id", str(cycle_id))
+                    .execute()
+                )
+                if cycle_res.data and cycle_res.data[0].get("status") == "Completed":
+                    scheme = cycle_res.data[0].get("scheme") or {}
+                    total_wks = int(scheme.get("total_weeks") or 18)
+                    remaining_res = (
+                        self.db.table("collections")
+                        .select("id", count="exact")
+                        .eq("loan_cycle_id", str(cycle_id))
+                        .eq("payment_status", "Paid")
+                        .execute()
+                    )
+                    remaining_count = remaining_res.count or 0
+                    if remaining_count < total_wks:
+                        self.db.table("members").update({"status": "Active"}).eq("id", str(member_id)).execute()
+                        self.db.table("loan_cycles").update({"status": "Active"}).eq("id", str(cycle_id)).execute()
+            except Exception as e:
+                logger.warning("Failed to check/revert member completion status on collection delete: %s", e)
+
         invalidate_dashboard_cache()
         return True
 
@@ -960,13 +1021,14 @@ class CollectionService:
             except Exception:
                 pass
 
-        # Fetch Paid Counts per Loan Cycle
-        paid_counts = {}
+        # Fetch Paid Collections & Amounts per Loan Cycle
+        paid_counts: dict[str, int] = {}
+        paid_amounts: dict[str, Decimal] = {}
         if cycle_ids:
             try:
                 p_res = (
                     self.db.table("collections")
-                    .select("loan_cycle_id")
+                    .select("loan_cycle_id, amount_paid")
                     .in_("loan_cycle_id", cycle_ids)
                     .eq("payment_status", "Paid")
                     .execute()
@@ -974,6 +1036,8 @@ class CollectionService:
                 for r in (p_res.data or []):
                     cid = str(r["loan_cycle_id"])
                     paid_counts[cid] = paid_counts.get(cid, 0) + 1
+                    amt = Decimal(str(r.get("amount_paid") or "0.00"))
+                    paid_amounts[cid] = paid_amounts.get(cid, Decimal("0.00")) + amt
             except Exception:
                 pass
 
@@ -1012,7 +1076,14 @@ class CollectionService:
                 item["total_weeks"] = total_weeks
 
                 cid = str(item.get("loan_cycle_id", ""))
-                weeks_paid = paid_counts.get(cid, int(item.get("week_number", 1)))
+                raw_count = paid_counts.get(cid, int(item.get("week_number", 1)))
+                total_cycle_paid = paid_amounts.get(cid, Decimal("0.00"))
+                if total_cycle_paid > Decimal("0.00") and weekly_inst > Decimal("0.00"):
+                    calc_weeks = int((total_cycle_paid + Decimal("0.01")) // weekly_inst)
+                    weeks_paid = min(total_weeks, calc_weeks)
+                else:
+                    weeks_paid = min(total_weeks, raw_count)
+
                 remaining = max(0, total_weeks - weeks_paid)
                 item["weeks_paid"] = weeks_paid
                 item["remaining_installments"] = remaining
@@ -1048,18 +1119,25 @@ class CollectionService:
             item["weekly_installment"] = weekly_inst
             item["total_weeks"] = total_weeks
 
-            # Query paid weeks for outstanding calculation
+            # Query paid weeks and amounts for outstanding calculation
             loan_cycle_id = item.get("loan_cycle_id")
             if loan_cycle_id:
                 try:
                     paid_res = (
                         self.db.table("collections")
-                        .select("id")
+                        .select("id, amount_paid")
                         .eq("loan_cycle_id", str(loan_cycle_id))
                         .eq("payment_status", "Paid")
                         .execute()
                     )
-                    weeks_paid = len(paid_res.data or [])
+                    rows = paid_res.data or []
+                    raw_count = len(rows)
+                    tot_paid = sum(Decimal(str(r.get("amount_paid") or "0.00")) for r in rows)
+                    if tot_paid > Decimal("0.00") and weekly_inst > Decimal("0.00"):
+                        calc_w = int((tot_paid + Decimal("0.01")) // weekly_inst)
+                        weeks_paid = min(total_weeks, calc_w)
+                    else:
+                        weeks_paid = min(total_weeks, raw_count)
                 except Exception:
                     weeks_paid = 1
             else:
@@ -1143,31 +1221,35 @@ class CollectionService:
                 "groups": [],
             }
 
-        # 2. Fetch active members
-        members_res = (
-            self.db.table("members")
-            .select("id, member_code, member_name, phone_number, group_id, status, joined_date")
-            .eq("status", "Active")
-            .in_("group_id", active_gids)
-            .execute()
+        # 2. Fetch active members (paginated — bypasses PostgREST 1 000-row limit)
+        all_members_raw = _fetch_all_paginated(
+            self.db,
+            "members",
+            "id, member_code, member_name, phone_number, group_id, status, joined_date",
+            filters={"eq": [("status", "Active")], "in_": [("group_id", active_gids)]},
+            order_col="id",
         )
         active_members = [
-            m for m in (members_res.data or [])
+            m for m in all_members_raw
             if not m.get("joined_date") or m["joined_date"] <= target_date.isoformat()
         ]
         active_mids = [str(m["id"]) for m in active_members]
 
-        # 3. Fetch latest active loan cycles
-        cycles_res = (
-            self.db.table("loan_cycles")
-            .select("id, member_id, cycle_number, status, start_date, scheme:schemes(*)")
-            .in_("member_id", active_mids)
-            .eq("status", "Active")
-            .order("cycle_number", desc=True)
-            .execute()
+        # 3. Fetch latest active loan cycles (paginated — bypasses PostgREST 1 000-row limit)
+        all_cycles_raw = (
+            _fetch_all_paginated(
+                self.db,
+                "loan_cycles",
+                "id, member_id, cycle_number, status, start_date, scheme:schemes(*)",
+                filters={"in_": [("member_id", active_mids)], "eq": [("status", "Active")]},
+                order_col="cycle_number",
+                order_desc=True,
+            )
+            if active_mids
+            else []
         )
         cycle_map = {}
-        for c in (cycles_res.data or []):
+        for c in all_cycles_raw:
             mid = str(c["member_id"])
             if mid not in cycle_map:
                 c_start = c.get("start_date")
@@ -1239,7 +1321,13 @@ class CollectionService:
                 continue
 
             c_list = colls_map.get(mid, [])
-            paid_weeks_count = len(c_list)
+            raw_coll_count = len(c_list)
+            tot_c_paid = sum(Decimal(str(c.get("amount_paid") or "0.00")) for c in c_list)
+            if tot_c_paid > Decimal("0.00") and weekly_inst > Decimal("0.00"):
+                settled_weeks = int((tot_c_paid + Decimal("0.01")) // weekly_inst)
+                paid_weeks_count = min(total_weeks, settled_weeks)
+            else:
+                paid_weeks_count = min(total_weeks, raw_coll_count)
 
             # Check if member already has a collection recorded in this business week
             paid_this_week = any(
@@ -1288,8 +1376,13 @@ class CollectionService:
     def record_whole_week_collections(self, data: RecordWeekRequest) -> dict:
         """
         One-click atomic recording of collections for the whole business week.
-        Supports custom payment date (e.g., Sunday, Monday) and executes rapid batch inserts.
+        Protected by _bulk_recording_lock to prevent concurrent race conditions.
         """
+        with _bulk_recording_lock:
+            return self._record_whole_week_collections_internal(data)
+
+    def _record_whole_week_collections_internal(self, data: RecordWeekRequest) -> dict:
+        """Internal implementation of record_whole_week_collections."""
         target_date = data.payment_date or date.today()
         bw = data.business_week if data.business_week is not None else get_business_week(target_date)
         w_start, w_end = get_week_date_range(bw)
@@ -1334,31 +1427,35 @@ class CollectionService:
                 "errors": ["No active groups found."],
             }
 
-        # 2. Fetch active members
-        members_res = (
-            self.db.table("members")
-            .select("id, member_code, member_name, phone_number, group_id, status, joined_date")
-            .eq("status", "Active")
-            .in_("group_id", active_gids)
-            .execute()
+        # 2. Fetch active members (paginated — bypasses PostgREST 1 000-row limit)
+        all_members_raw = _fetch_all_paginated(
+            self.db,
+            "members",
+            "id, member_code, member_name, phone_number, group_id, status, joined_date",
+            filters={"eq": [("status", "Active")], "in_": [("group_id", active_gids)]},
+            order_col="id",
         )
         active_members = [
-            m for m in (members_res.data or [])
+            m for m in all_members_raw
             if not m.get("joined_date") or m["joined_date"] <= target_date.isoformat()
         ]
         active_mids = [str(m["id"]) for m in active_members]
 
-        # 3. Fetch active loan cycles
-        cycles_res = (
-            self.db.table("loan_cycles")
-            .select("id, member_id, cycle_number, status, start_date, scheme:schemes(*)")
-            .in_("member_id", active_mids)
-            .eq("status", "Active")
-            .order("cycle_number", desc=True)
-            .execute()
+        # 3. Fetch active loan cycles (paginated — bypasses PostgREST 1 000-row limit)
+        all_cycles_raw = (
+            _fetch_all_paginated(
+                self.db,
+                "loan_cycles",
+                "id, member_id, cycle_number, status, start_date, scheme:schemes(*)",
+                filters={"in_": [("member_id", active_mids)], "eq": [("status", "Active")]},
+                order_col="cycle_number",
+                order_desc=True,
+            )
+            if active_mids
+            else []
         )
         cycle_map = {}
-        for c in (cycles_res.data or []):
+        for c in all_cycles_raw:
             mid = str(c["member_id"])
             if mid not in cycle_map:
                 c_start = c.get("start_date")
@@ -1428,7 +1525,13 @@ class CollectionService:
 
             cid = str(m_cycle["id"])
             c_list = colls_map.get(mid, [])
-            paid_weeks_count = len(c_list)
+            raw_coll_count = len(c_list)
+            tot_c_paid = sum(Decimal(str(c.get("amount_paid") or "0.00")) for c in c_list)
+            if tot_c_paid > Decimal("0.00") and weekly_inst > Decimal("0.00"):
+                settled_weeks = int((tot_c_paid + Decimal("0.01")) // weekly_inst)
+                paid_weeks_count = min(total_weeks, settled_weeks)
+            else:
+                paid_weeks_count = min(total_weeks, raw_coll_count)
 
             # Check duplicate in this business week
             paid_this_week = any(
@@ -1487,36 +1590,440 @@ class CollectionService:
                 "errors": errors or [all_msg],
             }
 
-        # 7. Execute batch inserts in chunks of 50
-        chunk_size = 50
-        total_inserted = 0
-        for i in range(0, len(insert_rows), chunk_size):
-            chunk = insert_rows[i : i + chunk_size]
-            res = self.db.table("collections").insert(chunk).execute()
-            if res.data:
-                total_inserted += len(res.data)
+        # 7. Execute batch inserts with all-or-nothing atomic integrity
+        inserted_rows = []
+        inserted_ids = []
+        try:
+            # If total insert rows is within single transaction limit (<= 500 rows), execute as ONE native multi-row insert.
+            # In PostgreSQL, a single multi-row INSERT statement is strictly and natively ACID atomic.
+            if len(insert_rows) <= 500:
+                res = self.db.table("collections").insert(insert_rows).execute()
+                if res.data:
+                    inserted_rows = res.data
+                    inserted_ids = [r["id"] for r in res.data if isinstance(r, dict) and r.get("id")]
+                else:
+                    raise RuntimeError("Database returned empty response during bulk collections insert.")
             else:
-                logger.error("Failed to insert collection chunk %d-%d", i, i + len(chunk))
+                chunk_size = 100
+                for i in range(0, len(insert_rows), chunk_size):
+                    chunk = insert_rows[i : i + chunk_size]
+                    res = self.db.table("collections").insert(chunk).execute()
+                    if res.data:
+                        inserted_rows.extend(res.data)
+                        inserted_ids.extend([r["id"] for r in res.data if isinstance(r, dict) and r.get("id")])
+                    else:
+                        raise RuntimeError(f"Database returned empty response for chunk {i // chunk_size + 1}")
+        except Exception as e:
+            # ATOMIC ROLLBACK: Remove all partially inserted collections if multi-chunk failed
+            if inserted_ids:
+                logger.error("Rolling back %d partially inserted collections due to error: %s", len(inserted_ids), e)
+                try:
+                    self.db.table("collections").delete().in_("id", inserted_ids).execute()
+                except Exception as rollback_err:
+                    logger.critical("Failed to rollback partial collections: %s", rollback_err)
+                    raise HTTPException(
+                        status_code=500,
+                        detail=(
+                            f"CRITICAL: Bulk recording failed ({e}), and automatic rollback also failed ({rollback_err}). "
+                            f"{len(inserted_ids)} partial records may exist in the database with IDs: {inserted_ids[:5]}. "
+                            f"Please contact your administrator immediately."
+                        ),
+                    )
+            raise HTTPException(
+                status_code=500,
+                detail=f"Bulk recording failed during batch insert: {e}. All {len(inserted_ids)} partial records have been safely rolled back. No payments were saved. Please retry.",
+            )
 
-        # 8. Mark completed members if any
+        # 8. Mark completed members if any (only for confirmed inserted rows)
+        inserted_member_ids = {r.get("member_id") for r in inserted_rows if isinstance(r, dict)}
         for comp_mid, comp_cid in members_to_complete:
-            try:
-                self.db.table("members").update({"status": "Completed"}).eq("id", comp_mid).execute()
-                self.db.table("loan_cycles").update({"status": "Completed"}).eq("id", comp_cid).execute()
-            except Exception:
-                pass
+            if comp_mid in inserted_member_ids:
+                try:
+                    self.db.table("members").update({"status": "Completed"}).eq("id", comp_mid).execute()
+                    self.db.table("loan_cycles").update({"status": "Completed"}).eq("id", comp_cid).execute()
+                except Exception:
+                    pass
+
+        actual_total_amount = sum(
+            (Decimal(str(r["amount_paid"])) for r in inserted_rows), Decimal("0.00")
+        )
 
         invalidate_dashboard_cache()
 
         return {
             "business_week": bw,
             "payment_date": target_date,
-            "total_recorded": total_inserted,
-            "total_amount": total_amount,
+            "total_recorded": len(inserted_rows),
+            "total_amount": actual_total_amount,
             "skipped_count": skipped_count,
             "zero_payment_count": zero_payment_count,
             "errors": errors,
         }
+
+    def get_early_loan_closure_quote(self, member_id: UUID) -> dict:
+        """
+        Calculates authoritative early loan closure quote for an active member.
+        Determines:
+        - Remaining installments (weeks)
+        - Exact early closure settlement amount (100% remaining installments, no waiver/discount)
+        - Full contextual details for confirmation modal
+        """
+        # 1. Fetch Member with Group and Scheme
+        m_res = (
+            self.db.table("members")
+            .select("*, group:groups(*, scheme:schemes(*))")
+            .eq("id", str(member_id))
+            .execute()
+        )
+        if not m_res.data:
+            raise HTTPException(status_code=404, detail="Member not found.")
+
+        member = m_res.data[0]
+        group = member.get("group") or {}
+        if not group:
+            raise HTTPException(status_code=400, detail="Member has no associated group.")
+
+        # 2. Fetch Latest Loan Cycle
+        cycle_res = (
+            self.db.table("loan_cycles")
+            .select("*, scheme:schemes(*)")
+            .eq("member_id", str(member_id))
+            .order("cycle_number", desc=True)
+            .limit(1)
+            .execute()
+        )
+        if not cycle_res.data:
+            raise HTTPException(status_code=400, detail="No loan cycle found for this member.")
+
+        loan_cycle = cycle_res.data[0]
+        scheme = loan_cycle.get("scheme") or group.get("scheme") or {}
+        if not scheme:
+            raise HTTPException(status_code=400, detail="Loan scheme configuration not found.")
+
+        total_weeks = int(scheme.get("total_weeks") or 18)
+        weekly_installment = get_effective_weekly_installment(group, scheme, self.db)
+        contractual_repayment = weekly_installment * Decimal(total_weeks)
+
+        # 3. Check Eligibility
+        is_eligible = True
+        ineligibility_reason = None
+
+        if member.get("status") != "Active":
+            is_eligible = False
+            ineligibility_reason = f"Member is in '{member.get('status')}' status (must be Active)."
+        elif loan_cycle.get("status") != "Active":
+            is_eligible = False
+            ineligibility_reason = f"Loan cycle is already in '{loan_cycle.get('status')}' status."
+
+        # 4. Fetch all Paid collections for this cycle
+        colls_res = (
+            self.db.table("collections")
+            .select("id, week_number, amount_paid, payment_date, remarks, receipt_code")
+            .eq("loan_cycle_id", str(loan_cycle["id"]))
+            .eq("payment_status", "Paid")
+            .order("week_number", desc=False)
+            .execute()
+        )
+        paid_colls = colls_res.data or []
+
+        # Check if early closure was already recorded
+        for c in paid_colls:
+            rem = (c.get("remarks") or "").lower()
+            if "early loan closure" in rem or "early closure" in rem:
+                is_eligible = False
+                ineligibility_reason = f"Loan already settled early via Receipt {c.get('receipt_code', '')}."
+                break
+
+        total_paid_so_far = sum(Decimal(str(c.get("amount_paid") or "0.00")) for c in paid_colls)
+
+        if weekly_installment > Decimal("0.00"):
+            calc_weeks = int((total_paid_so_far + Decimal("0.01")) // weekly_installment)
+            weeks_paid = min(total_weeks, calc_weeks)
+        else:
+            weeks_paid = min(total_weeks, len(paid_colls))
+
+        remaining_weeks = max(0, total_weeks - weeks_paid)
+        remaining_amount = max(Decimal("0.00"), contractual_repayment - total_paid_so_far)
+
+        if is_eligible and (remaining_amount <= Decimal("0.00") or remaining_weeks == 0):
+            is_eligible = False
+            ineligibility_reason = "Loan is already 100% repaid."
+
+        return {
+            "member_id": member["id"],
+            "member_name": member["member_name"],
+            "member_code": member.get("member_code"),
+            "group_id": group.get("id"),
+            "group_name": group.get("group_name", ""),
+            "loan_cycle_id": loan_cycle["id"],
+            "cycle_number": loan_cycle.get("cycle_number", 1),
+            "scheme_id": scheme.get("id"),
+            "scheme_name": scheme.get("scheme_name", ""),
+            "loan_amount": Decimal(str(scheme.get("loan_amount") or "0.00")),
+            "weekly_installment": weekly_installment,
+            "total_weeks": total_weeks,
+            "weeks_paid": weeks_paid,
+            "remaining_weeks": remaining_weeks,
+            "contractual_repayment": contractual_repayment,
+            "total_paid_so_far": total_paid_so_far,
+            "early_closure_amount": remaining_amount,
+            "suggested_date": date.today(),
+            "is_eligible": is_eligible,
+            "ineligibility_reason": ineligibility_reason,
+        }
+
+    def record_early_loan_closure(
+        self,
+        member_id: UUID,
+        settlement_date: Optional[date] = None,
+        collector_id: Optional[UUID] = None,
+        remarks: Optional[str] = None,
+    ) -> dict:
+        """
+        Records an atomic early loan closure for an active member.
+        - Calculates remaining scheduled installments (100% balance, no discount/waiver)
+        - Creates a single settlement receipt in collections table credited on actual payment date
+        - Updates member status to 'Completed' and loan_cycle status to 'Completed'
+        - Thread-safe via _bulk_recording_lock and database-level row locks
+        - Idempotent: safe against network timeouts and retry requests
+        - Attempts native PostgreSQL RPC transaction (Migration 008) first;
+          falls back to hardened service-layer rollback with two-way compensation
+        """
+        target_date = settlement_date or date.today()
+        if target_date > date.today():
+            raise HTTPException(
+                status_code=400,
+                detail="Settlement payment date cannot be in the future.",
+            )
+
+        with _bulk_recording_lock:
+            # 1. Idempotency Guard (Network Timeout / Retry Handling)
+            # If the client timed out while waiting for a previous request that succeeded,
+            # return the existing settlement receipt instead of failing or creating duplicates.
+            try:
+                existing_res = (
+                    self.db.table("collections")
+                    .select("*, member:members(status, member_name, member_code, group_id, group:groups(group_name, weekly_installment, scheme:schemes(total_weeks, weekly_installment, loan_amount))), loan_cycle:loan_cycles(cycle_number, status)")
+                    .eq("member_id", str(member_id))
+                    .eq("payment_status", "Paid")
+                    .ilike("remarks", "%early%closure%")
+                    .order("created_at", desc=True)
+                    .limit(1)
+                    .execute()
+                )
+                if existing_res.data:
+                    existing_coll = existing_res.data[0]
+                    mem_info = existing_coll.get("member") or {}
+                    cycle_info = existing_coll.get("loan_cycle") or {}
+                    if mem_info.get("status") == "Completed" or cycle_info.get("status") == "Completed":
+                        grp_info = mem_info.get("group") or {}
+                        sch_info = grp_info.get("scheme") or {}
+                        tot_wks = int(sch_info.get("total_weeks") or 18)
+                        wk_inst = Decimal(str(grp_info.get("weekly_installment") or sch_info.get("weekly_installment") or "760.00"))
+                        contractual_rep = wk_inst * tot_wks
+                        return {
+                            "member_id": member_id,
+                            "member_name": mem_info.get("member_name", ""),
+                            "member_code": mem_info.get("member_code"),
+                            "group_id": mem_info.get("group_id"),
+                            "group_name": grp_info.get("group_name", ""),
+                            "loan_cycle_id": existing_coll.get("loan_cycle_id"),
+                            "cycle_number": cycle_info.get("cycle_number", 1),
+                            "settlement_date": date.fromisoformat(existing_coll["payment_date"]) if existing_coll.get("payment_date") else target_date,
+                            "weeks_previously_paid": tot_wks,
+                            "weeks_settled_by_closure": 0,
+                            "total_weeks": tot_wks,
+                            "weekly_installment": wk_inst,
+                            "total_contractual_amount": contractual_rep,
+                            "amount_previously_paid": contractual_rep,
+                            "early_closure_amount": Decimal(str(existing_coll.get("amount_paid") or "0")),
+                            "final_total_paid": contractual_rep,
+                            "outstanding_amount": Decimal("0.00"),
+                            "member_status": "Completed",
+                            "cycle_status": "Completed",
+                            "receipt_id": existing_coll.get("id"),
+                            "receipt_code": existing_coll.get("receipt_code"),
+                            "remarks": existing_coll.get("remarks"),
+                        }
+            except Exception as idemp_err:
+                logger.debug("Idempotency pre-check skipped: %s", idemp_err)
+
+            # 2. Attempt Native PostgreSQL RPC Transaction (Migration 008)
+            try:
+                rpc_res = self.db.rpc(
+                    "close_loan_early_atomic",
+                    {
+                        "p_member_id": str(member_id),
+                        "p_settlement_date": target_date.isoformat(),
+                        "p_collector_id": str(collector_id) if collector_id else None,
+                        "p_remarks": remarks.strip() if remarks and remarks.strip() else None,
+                    },
+                ).execute()
+                if rpc_res.data:
+                    invalidate_dashboard_cache()
+                    d = rpc_res.data
+                    return {
+                        "member_id": d.get("member_id"),
+                        "member_name": d.get("member_name"),
+                        "member_code": d.get("member_code"),
+                        "group_id": d.get("group_id"),
+                        "group_name": d.get("group_name"),
+                        "loan_cycle_id": d.get("loan_cycle_id"),
+                        "cycle_number": d.get("cycle_number"),
+                        "settlement_date": target_date,
+                        "weeks_previously_paid": d.get("weeks_previously_paid"),
+                        "weeks_settled_by_closure": d.get("weeks_settled_by_closure"),
+                        "total_weeks": d.get("total_weeks"),
+                        "weekly_installment": Decimal(str(d.get("weekly_installment") or "0")),
+                        "total_contractual_amount": Decimal(str(d.get("total_contractual_amount") or "0")),
+                        "amount_previously_paid": Decimal(str(d.get("amount_previously_paid") or "0")),
+                        "early_closure_amount": Decimal(str(d.get("early_closure_amount") or "0")),
+                        "final_total_paid": Decimal(str(d.get("final_total_paid") or "0")),
+                        "outstanding_amount": Decimal("0.00"),
+                        "member_status": "Completed",
+                        "cycle_status": "Completed",
+                        "receipt_id": d.get("receipt_id"),
+                        "receipt_code": d.get("receipt_code"),
+                        "remarks": d.get("remarks"),
+                    }
+            except Exception as rpc_err:
+                err_msg = str(rpc_err)
+                for known_val in ["already 100%", "Member is in", "No active loan cycle", "already settled early", "Settlement payment date cannot be in the future"]:
+                    if known_val.lower() in err_msg.lower():
+                        raise HTTPException(status_code=400, detail=f"Cannot close loan early: {err_msg}")
+                logger.warning("RPC close_loan_early_atomic unavailable; reason: %s", err_msg)
+
+                # Strict check: Never silently fall back in production or if atomic enforcement is enabled
+                from app.core.config import get_settings
+                settings = get_settings()
+                if settings.is_production or getattr(settings, "ENFORCE_ATOMIC_EARLY_CLOSURE", False):
+                    raise HTTPException(
+                        status_code=500,
+                        detail=(
+                            f"Early loan closure failed: Database atomic procedure 'close_loan_early_atomic' "
+                            f"is unavailable ({err_msg}). Non-transactional fallback is strictly disabled in production. "
+                            f"Please verify that Migration 008 has been executed in the Supabase SQL Editor and permissions are granted."
+                        ),
+                    )
+
+            # 3. Application-Level Fallback Handler
+            quote = self.get_early_loan_closure_quote(member_id)
+            if not quote["is_eligible"]:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Cannot close loan early: {quote['ineligibility_reason']}",
+                )
+
+            resolved_collector_id = self._get_or_create_default_collector_id(collector_id)
+
+            total_weeks = quote["total_weeks"]
+            weeks_paid = quote["weeks_paid"]
+            remaining_weeks = quote["remaining_weeks"]
+            closure_amount = quote["early_closure_amount"]
+            starting_week = weeks_paid + 1 if weeks_paid < total_weeks else total_weeks
+
+            default_remarks = (
+                f"Early Loan Closure - Settled {remaining_weeks} remaining installments "
+                f"(Weeks {starting_week} to {total_weeks}) for Rs. {closure_amount:,.2f} on {target_date.isoformat()}"
+            )
+            final_remarks = remarks.strip() if remarks and remarks.strip() else default_remarks
+
+            # Insert single settlement collection record
+            insert_data = {
+                "loan_cycle_id": str(quote["loan_cycle_id"]),
+                "member_id": str(member_id),
+                "group_id": str(quote["group_id"]),
+                "collector_id": resolved_collector_id,
+                "week_number": total_weeks,
+                "payment_date": target_date.isoformat(),
+                "amount_paid": float(closure_amount),
+                "payment_status": PaymentStatus.PAID.value,
+                "remarks": final_remarks,
+            }
+
+            try:
+                res = self.db.table("collections").insert(insert_data).execute()
+                if not res.data:
+                    raise HTTPException(
+                        status_code=500,
+                        detail="Failed to record settlement collection in database.",
+                    )
+                new_coll = res.data[0]
+            except HTTPException:
+                raise
+            except Exception as e:
+                logger.error("Database insert error during early loan closure: %s", e)
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Failed to record early loan closure collection: {e}",
+                )
+
+            # Two-way compensating transaction for member and loan_cycle updates
+            member_updated = False
+            try:
+                self.db.table("members").update({
+                    "status": "Completed",
+                }).eq("id", str(member_id)).execute()
+                member_updated = True
+
+                self.db.table("loan_cycles").update({
+                    "status": "Completed",
+                    "end_date": target_date.isoformat(),
+                }).eq("id", str(quote["loan_cycle_id"])).execute()
+            except Exception as e:
+                logger.critical(
+                    "CRITICAL: Failed to mark member %s or loan cycle %s as Completed. "
+                    "Rolling back provisional collection %s. Error: %s",
+                    member_id, quote["loan_cycle_id"], new_coll.get("id"), e
+                )
+                rollback_errors = []
+                try:
+                    self.db.table("collections").delete().eq("id", str(new_coll["id"])).execute()
+                except Exception as rollback_err:
+                    rollback_errors.append(f"Failed to delete collection receipt {new_coll.get('id')}: {rollback_err}")
+
+                if member_updated:
+                    try:
+                        self.db.table("members").update({"status": "Active"}).eq("id", str(member_id)).execute()
+                    except Exception as revert_err:
+                        rollback_errors.append(f"Failed to revert member {member_id} status to Active: {revert_err}")
+
+                if rollback_errors:
+                    logger.critical(
+                        "CRITICAL INCONSISTENCY: Rollback failed after early closure error: %s",
+                        "; ".join(rollback_errors),
+                    )
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Failed to complete member loan lifecycle. Settlement was rolled back: {e}",
+                )
+
+            invalidate_dashboard_cache()
+
+            return {
+                "member_id": quote["member_id"],
+                "member_name": quote["member_name"],
+                "member_code": quote["member_code"],
+                "group_id": quote["group_id"],
+                "group_name": quote["group_name"],
+                "loan_cycle_id": quote["loan_cycle_id"],
+                "cycle_number": quote["cycle_number"],
+                "settlement_date": target_date,
+                "weeks_previously_paid": weeks_paid,
+                "weeks_settled_by_closure": remaining_weeks,
+                "total_weeks": total_weeks,
+                "weekly_installment": quote["weekly_installment"],
+                "total_contractual_amount": quote["contractual_repayment"],
+                "amount_previously_paid": quote["total_paid_so_far"],
+                "early_closure_amount": closure_amount,
+                "final_total_paid": quote["contractual_repayment"],
+                "outstanding_amount": Decimal("0.00"),
+                "member_status": "Completed",
+                "cycle_status": "Completed",
+                "receipt_id": new_coll.get("id"),
+                "receipt_code": new_coll.get("receipt_code"),
+                "remarks": final_remarks,
+            }
 
 
 def get_collection_service(db: Client) -> CollectionService:

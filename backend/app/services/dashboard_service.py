@@ -502,19 +502,22 @@ class DashboardService:
             if not cycles:
                 return Decimal("0.00")
 
-            # Bulk fetch paid collection counts for all these cycles
+            # Bulk fetch paid collections and amounts for all these cycles
             cycle_ids = [str(c["id"]) for c in cycles]
             paid_res = self._execute(
                 self.db.table("collections")
-                .select("loan_cycle_id")
+                .select("loan_cycle_id, amount_paid")
                 .in_("loan_cycle_id", cycle_ids)
                 .eq("payment_status", "Paid")
             )
-            # Build a paid-count map: cycle_id → count
+            # Build paid maps: cycle_id → count, cycle_id → total_paid
             paid_counts: dict[str, int] = {}
+            paid_amounts: dict[str, Decimal] = {}
             for row in (paid_res.data or []):
                 cid = str(row["loan_cycle_id"])
                 paid_counts[cid] = paid_counts.get(cid, 0) + 1
+                amt = Decimal(str(row.get("amount_paid") or "0.00"))
+                paid_amounts[cid] = paid_amounts.get(cid, Decimal("0.00")) + amt
 
             # Sum outstanding across all active cycles
             total_outstanding = Decimal("0.00")
@@ -524,9 +527,20 @@ class DashboardService:
                     continue
                 weekly_inst = Decimal(str(scheme.get("weekly_installment") or "0.00"))
                 total_weeks = int(scheme["total_weeks"])
-                paid_count = paid_counts.get(str(cycle["id"]), 0)
-                remaining = max(0, total_weeks - paid_count)
-                total_outstanding += Decimal(remaining) * weekly_inst
+                cid = str(cycle["id"])
+                raw_count = paid_counts.get(cid, 0)
+                tot_paid = paid_amounts.get(cid, Decimal("0.00"))
+                if tot_paid > Decimal("0.00") and weekly_inst > Decimal("0.00"):
+                    calc_weeks = int((tot_paid + Decimal("0.01")) // weekly_inst)
+                    paid_count = min(total_weeks, calc_weeks)
+                else:
+                    paid_count = min(total_weeks, raw_count)
+                if tot_paid > Decimal("0.00") and weekly_inst > Decimal("0.00"):
+                    contractual = Decimal(total_weeks) * weekly_inst
+                    total_outstanding += max(Decimal("0.00"), contractual - tot_paid)
+                else:
+                    remaining = max(0, total_weeks - paid_count)
+                    total_outstanding += Decimal(remaining) * weekly_inst
 
             return total_outstanding
         except Exception as e:

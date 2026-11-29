@@ -101,7 +101,7 @@ export function RecordPaymentModal({
     () => groups.find((g) => g.id === selectedGroupId),
     [groups, selectedGroupId]
   );
-  const groupTotalWeeks = selectedGroup?.scheme?.total_weeks || 15;
+  const groupTotalWeeks = selectedGroup?.scheme?.total_weeks || 18;
   const groupDefaultWeekly = Number(selectedGroup?.weekly_installment || selectedGroup?.scheme?.weekly_installment || 760);
 
   // Fetch active members belonging strictly to the selected group
@@ -246,6 +246,21 @@ export function RecordPaymentModal({
       const amt = Number(memberAmounts[m.id]) || 0;
       return sum + amt;
     }, 0);
+  }, [checkedMembers, memberAmounts]);
+
+  // Members who are payable (< groupTotalWeeks) but currently UNCHECKED
+  const uncheckedPayableMembers = useMemo(() => {
+    return sortedMembers.filter(
+      (m) => (m.weeks_paid || 0) < groupTotalWeeks && !selectedMemberIds.has(m.id)
+    );
+  }, [sortedMembers, selectedMemberIds, groupTotalWeeks]);
+
+  // Checked members who have their amount set to 0
+  const zeroAmountCheckedMembers = useMemo(() => {
+    return checkedMembers.filter((m) => {
+      const amt = Number(memberAmounts[m.id]);
+      return amt === 0;
+    });
   }, [checkedMembers, memberAmounts]);
 
   // ── Single Mode React Hook Form ─────────────────────────────────────────────
@@ -849,6 +864,41 @@ export function RecordPaymentModal({
                     placeholder={t('recordPayment.notesPlaceholder')}
                     className="w-full h-9 px-3 text-xs bg-surface border border-border rounded-lg text-secondary-900 focus:outline-none focus:ring-2 focus:ring-primary-500 placeholder:text-secondary-400"
                   />
+                </div>
+              )}
+
+              {/* Pre-submission Exclusions Warning Banner */}
+              {(uncheckedPayableMembers.length > 0 || zeroAmountCheckedMembers.length > 0) && (
+                <div className="rounded-xl bg-amber-50 border border-amber-200/80 p-3 text-xs text-amber-900 space-y-1.5 mt-2">
+                  <div className="flex items-center gap-1.5 font-semibold text-amber-800">
+                    <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" />
+                    <span>
+                      {language === 'ta'
+                        ? 'கவனிக்கவும்: பின்வரும் உறுப்பினர்கள் இந்த வசூலில் பதிவு செய்யப்பட மாட்டார்கள்'
+                        : 'Notice: The following members will NOT be recorded in this collection'}
+                    </span>
+                  </div>
+                  {uncheckedPayableMembers.length > 0 && (
+                    <div className="text-[11px] text-amber-800">
+                      <span className="font-medium">
+                        {language === 'ta' ? 'தேர்ந்தெடுக்கப்படாதவர்கள்' : 'Unchecked (Skipped)'} ({uncheckedPayableMembers.length}):
+                      </span>{' '}
+                      {uncheckedPayableMembers.map((m) => m.member_name).join(', ')}
+                    </div>
+                  )}
+                  {zeroAmountCheckedMembers.length > 0 && (
+                    <div className="text-[11px] text-amber-800">
+                      <span className="font-medium">
+                        {language === 'ta' ? '₹0 என அமைக்கப்பட்டவர்கள்' : 'Set to ₹0 (Unpaid)'} ({zeroAmountCheckedMembers.length}):
+                      </span>{' '}
+                      {zeroAmountCheckedMembers.map((m) => m.member_name).join(', ')}
+                    </div>
+                  )}
+                  <div className="text-[10px] text-amber-700 italic">
+                    {language === 'ta'
+                      ? 'இவர்களுக்கு வசூல் பதிவு உருவாக்கப்படாது; தவணை வாரம் நிலுவையிலேயே இருக்கும்.'
+                      : 'No collection records will be created; upcoming installment weeks remain pending.'}
+                  </div>
                 </div>
               )}
             </div>

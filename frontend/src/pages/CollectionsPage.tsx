@@ -32,6 +32,7 @@ export function CollectionsPage() {
 
   // Toast State
   const [successToast, setSuccessToast] = useState<ToastState | null>(null);
+  const [warningToast, setWarningToast] = useState<ToastState | null>(null);
 
   // Filter State
   const [filters, setFilters] = useState<CollectionFiltersState>({});
@@ -78,6 +79,17 @@ export function CollectionsPage() {
           variant="success"
           duration={TOAST_DURATION_MS}
           onClose={() => setSuccessToast(null)}
+        />
+      )}
+
+      {/* ── Warning Toast (bulk recording partial errors) ─────────────────────── */}
+      {warningToast && (
+        <Toast
+          message={warningToast.message}
+          description={warningToast.description}
+          variant="error"
+          duration={TOAST_DURATION_MS}
+          onClose={() => setWarningToast(null)}
         />
       )}
 
@@ -196,6 +208,18 @@ export function CollectionsPage() {
               ? `${result.total_recorded} பதிவுகள் வெற்றிகரமாக சேர்க்கப்பட்டன (${formatCurrency(Number(result.total_amount))}).`
               : `${result.total_recorded} payments successfully recorded (${formatCurrency(Number(result.total_amount))}).`,
           });
+          // Fix 3: Surface any per-member errors from bulk recording so the operator
+          // is never silently unaware that some members were skipped due to data issues.
+          if (result.errors && result.errors.length > 0) {
+            setWarningToast({
+              message: language === 'ta'
+                ? `${result.errors.length} உறுப்பினர்களுக்கு பிழை ஏற்பட்டது`
+                : `${result.errors.length} member(s) had errors`,
+              description: language === 'ta'
+                ? 'சில உறுப்பினர்களுக்கு பணம் பதிவு செய்யப்படவில்லை. விவரங்களுக்கு பதிவேட்டை சரிபார்க்கவும்.'
+                : `Could not record payments for ${result.errors.length} member(s). Check the records manually.`,
+            });
+          }
           refetchCollections();
         }}
       />

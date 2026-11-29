@@ -10,3 +10,4 @@ export * from './components/MemberFormModal';
 export * from './components/UpdateMemberFormModal';
 export * from './components/MemberDetailsModal';
 export * from './components/MemberStatusConfirmModal';
+export * from './components/EarlyCloseLoanModal';

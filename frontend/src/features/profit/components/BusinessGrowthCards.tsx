@@ -77,7 +77,7 @@ export function BusinessGrowthCards({ summary }: BusinessGrowthCardsProps) {
       </div>
 
       <div className="rounded-lg bg-secondary-50/70 border border-border p-3 text-xs text-secondary-600">
-        <strong>Total Business Portfolio:</strong> {totalGroups} groups · {summary?.total_members_count || 0} active members · {summary?.active_loan_cycles_count || 0} active loan cycles
+        <strong>Total Business Portfolio:</strong> {totalGroups} groups · {summary?.total_members_count || 0} total members · {summary?.active_loan_cycles_count || 0} active loan cycles
       </div>
     </div>
   );

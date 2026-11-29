@@ -1,11 +1,12 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Button } from '@/components/ui/Button';
 import { formatCurrency, formatDate } from '@/utils/format';
 import { MemberStatusBadge } from './MemberStatusBadge';
+import { EarlyCloseLoanModal } from './EarlyCloseLoanModal';
 import type { Member } from '../types';
 import { useCollections } from '@/features/collections/hooks/useCollections';
-import { CreditCard, History, MapPin, Phone, Shield, User, X } from 'lucide-react';
+import { CreditCard, History, MapPin, Phone, Shield, ShieldCheck, User, X } from 'lucide-react';
 import { useLanguage } from '@/i18n';
 
 interface MemberDetailsModalProps {
@@ -22,6 +23,7 @@ export function MemberDetailsModal({
   onEdit,
 }: MemberDetailsModalProps) {
   const { language } = useLanguage();
+  const [isEarlyCloseModalOpen, setIsEarlyCloseModalOpen] = useState(false);
   // Lock body scroll while modal is open
   useEffect(() => {
     if (isOpen) {
@@ -63,13 +65,31 @@ export function MemberDetailsModal({
   const paidCollections = memberCollections.filter(
     (c) => c.member_id === member.id && c.payment_status === 'Paid',
   );
-  const weeksPaid = paidCollections.length;
-  const totalWeeks = weeklyInstallment > 0 ? Math.round(loanAmount / weeklyInstallment) : 0;
-  const progressPct = totalWeeks > 0 ? Math.min((weeksPaid / totalWeeks) * 100, 100) : 0;
+  const totalWeeks = Number(
+    member.total_weeks ||
+    (member as any).group?.scheme?.total_weeks ||
+    18
+  );
+  const isCompleted =
+    member.status === 'Completed' ||
+    Boolean(currentCycle && currentCycle.status === 'Completed');
+  const weeklyInst = Number(
+    member.weekly_installment ||
+    (member as any).group?.weekly_installment ||
+    (member as any).group?.scheme?.weekly_installment ||
+    760
+  );
   const totalPaid = paidCollections.reduce(
     (sum, c) => sum + Number(c.amount_paid || 0),
     0,
   );
+  const calcWeeksFromPayments =
+    weeklyInst > 0
+      ? Math.floor((totalPaid + 0.01) / weeklyInst)
+      : paidCollections.length;
+  const financialWeeks = Math.min(totalWeeks, calcWeeksFromPayments);
+  const weeksPaid = isCompleted ? Math.max(financialWeeks, totalWeeks) : financialWeeks;
+  const progressPct = totalWeeks > 0 ? Math.min((weeksPaid / totalWeeks) * 100, 100) : 0;
 
   return createPortal(
     <div
@@ -145,7 +165,7 @@ export function MemberDetailsModal({
           </div>
 
           {/* Repayment Progress */}
-          {member.status === 'Active' && totalWeeks > 0 && (
+          {(member.status === 'Active' || member.status === 'Completed') && totalWeeks > 0 && (
             <div className="rounded-xl border border-border p-3.5">
               <div className="flex items-center justify-between text-xs font-medium text-secondary-600 mb-2">
                 <span>{language === 'ta' ? 'திருப்பிச் செலுத்தும் முன்னேற்றம்' : 'Repayment Progress'}</span>
@@ -160,8 +180,20 @@ export function MemberDetailsModal({
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
-              <div className="mt-1 text-right text-[11px] text-secondary-500">
-                {Math.round(progressPct)}% {language === 'ta' ? 'முடிந்தது' : 'complete'}
+              <div className="mt-1 flex items-center justify-between text-[11px] text-secondary-500">
+                {member.status === 'Active' && weeksPaid < totalWeeks ? (
+                  <button
+                    type="button"
+                    onClick={() => setIsEarlyCloseModalOpen(true)}
+                    className="text-emerald-700 hover:text-emerald-800 font-semibold underline underline-offset-2 flex items-center gap-1 cursor-pointer"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                    {language === 'ta' ? 'முன்கூட்டியே கடன் முடிக்கவா?' : 'Early close loan?'}
+                  </button>
+                ) : <span />}
+                <span>
+                  {Math.round(progressPct)}% {language === 'ta' ? 'முடிந்தது' : 'complete'}
+                </span>
               </div>
             </div>
           )}
@@ -321,30 +353,52 @@ export function MemberDetailsModal({
               <div className="flex items-center gap-2 font-semibold text-secondary-900 mb-2.5 text-sm">
                 <History className="h-4 w-4 text-primary-600" />
                 {language === 'ta'
-                  ? `பணம் செலுத்திய வரலாறு (${paidCollections.length} தவணைகள்)`
-                  : `Payment History (${paidCollections.length} payments)`}
+                  ? `பணம் செலுத்திய வரலாறு (${weeksPaid}/${totalWeeks} தவணைகள் பூர்த்தி)`
+                  : `Payment History (${weeksPaid}/${totalWeeks} installments settled)`}
               </div>
               <div className="max-h-48 overflow-y-auto space-y-1">
                 {paidCollections
                   .sort((a, b) => a.week_number - b.week_number)
-                  .map((c) => (
-                    <div
-                      key={c.id}
-                      className="flex items-center justify-between rounded-md bg-secondary-50/60 px-3 py-1.5 text-xs"
-                    >
-                      <div className="flex items-center gap-2">
-                        <span className="inline-flex items-center justify-center w-7 h-5 rounded bg-secondary-200 text-[10px] font-bold text-secondary-700">
-                          W{c.week_number}
-                        </span>
-                        <span className="text-secondary-500">
-                          {formatDate(c.payment_date)}
-                        </span>
+                  .map((c) => {
+                    const isEarly =
+                      (c.remarks || '').toLowerCase().includes('early loan closure') ||
+                      (c.remarks || '').toLowerCase().includes('early closure');
+                    return (
+                      <div
+                        key={c.id}
+                        className={`flex items-center justify-between rounded-md px-3 py-1.5 text-xs transition-colors ${
+                          isEarly ? 'bg-emerald-50/80 border border-emerald-200' : 'bg-secondary-50/60'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`inline-flex items-center justify-center px-1.5 h-5 rounded text-[10px] font-bold ${
+                              isEarly ? 'bg-emerald-600 text-white' : 'bg-secondary-200 text-secondary-700'
+                            }`}
+                          >
+                            {isEarly
+                              ? language === 'ta'
+                                ? 'முன்கூட்டியே முடித்தல்'
+                                : 'Early Closure'
+                              : `W${c.week_number}`}
+                          </span>
+                          <span className="text-secondary-500">
+                            {formatDate(c.payment_date)}
+                          </span>
+                          {c.receipt_code && (
+                            <span className="text-[10px] font-mono text-secondary-400">
+                              {c.receipt_code}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-right">
+                          <span className={`font-semibold ${isEarly ? 'text-emerald-800' : 'text-secondary-900'}`}>
+                            {formatCurrency(Number(c.amount_paid))}
+                          </span>
+                        </div>
                       </div>
-                      <span className="font-semibold text-secondary-900">
-                        {formatCurrency(Number(c.amount_paid))}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
               </div>
             </div>
           )}
@@ -352,27 +406,45 @@ export function MemberDetailsModal({
 
         {/* Footer — Always pinned at bottom with safe-area spacing */}
         <div className="flex items-center justify-between border-t border-border px-4 py-3 sm:px-6 sm:py-3.5 bg-surface flex-shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))]">
-          {onEdit ? (
-            <Button
-              variant="outline"
-              onClick={() => {
-                onClose();
-                onEdit(member);
-              }}
-              className="min-h-[44px] px-4 text-primary-700 border-primary-200 hover:bg-primary-50"
-            >
-              {language === 'ta' ? 'விவரங்களைத் திருத்து' : 'Edit Member'}
-            </Button>
-          ) : <div />}
+          <div className="flex items-center gap-2">
+            {onEdit && (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  onClose();
+                  onEdit(member);
+                }}
+                className="min-h-[44px] px-3 sm:px-4 text-primary-700 border-primary-200 hover:bg-primary-50 text-xs sm:text-sm"
+              >
+                {language === 'ta' ? 'விவரங்களைத் திருத்து' : 'Edit Member'}
+              </Button>
+            )}
+            {member.status === 'Active' && weeksPaid < totalWeeks && (
+              <Button
+                variant="outline"
+                onClick={() => setIsEarlyCloseModalOpen(true)}
+                className="min-h-[44px] px-3 sm:px-4 text-emerald-700 border-emerald-300 hover:bg-emerald-50 text-xs sm:text-sm font-medium flex items-center gap-1.5"
+              >
+                <ShieldCheck className="h-4 w-4 text-emerald-600" />
+                {language === 'ta' ? 'முன்கூட்டியே கடன் முடித்தல்' : 'Early Close Loan'}
+              </Button>
+            )}
+          </div>
           <Button
             variant="outline"
             onClick={onClose}
-            className="min-h-[44px] px-6"
+            className="min-h-[44px] px-5 sm:px-6 text-xs sm:text-sm"
           >
             {language === 'ta' ? 'மூடு' : 'Close'}
           </Button>
         </div>
       </div>
+
+      <EarlyCloseLoanModal
+        member={member}
+        isOpen={isEarlyCloseModalOpen}
+        onClose={() => setIsEarlyCloseModalOpen(false)}
+      />
     </div>,
     document.body
   );

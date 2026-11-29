@@ -87,3 +87,32 @@ export function useUpdateMemberStatus() {
     },
   });
 }
+
+export function useEarlyLoanClosureQuote(memberId?: string, enabled = true) {
+  return useQuery({
+    queryKey: [...MEMBERS_QUERY_KEY, memberId, 'early-closure-quote'],
+    queryFn: () => {
+      if (!memberId) throw new Error('memberId is required');
+      return memberApi.getEarlyClosureQuote(memberId);
+    },
+    enabled: Boolean(memberId) && enabled,
+    staleTime: 0,
+  });
+}
+
+export function useEarlyLoanClosure() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: memberApi.closeLoanEarly,
+    onSuccess: (_, variables) => {
+      queryClient.invalidateQueries({ queryKey: MEMBERS_QUERY_KEY });
+      queryClient.invalidateQueries({
+        queryKey: [...MEMBERS_QUERY_KEY, variables.id],
+      });
+      queryClient.invalidateQueries({ queryKey: ['collections'] });
+      queryClient.invalidateQueries({ queryKey: ['groups'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+    },
+  });
+}

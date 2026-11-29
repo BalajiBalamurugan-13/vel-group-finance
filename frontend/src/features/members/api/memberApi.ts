@@ -1,6 +1,9 @@
 import { httpClient } from '@/lib/axios';
 import type { ApiResponse } from '@/types/common';
 import type {
+  EarlyLoanClosureQuote,
+  EarlyLoanClosureRequest,
+  EarlyLoanClosureResponse,
   Member,
   MemberCreate,
   MemberStatusUpdate,
@@ -60,6 +63,27 @@ export const memberApi = {
   }): Promise<Member> => {
     const { data } = await httpClient.patch<ApiResponse<Member>>(
       `/members/${id}/status`,
+      payload,
+    );
+    return data.data;
+  },
+
+  getEarlyClosureQuote: async (id: string): Promise<EarlyLoanClosureQuote> => {
+    const { data } = await httpClient.get<ApiResponse<EarlyLoanClosureQuote>>(
+      `/members/${id}/early-closure-quote`,
+    );
+    return data.data;
+  },
+
+  closeLoanEarly: async ({
+    id,
+    payload,
+  }: {
+    id: string;
+    payload: EarlyLoanClosureRequest;
+  }): Promise<EarlyLoanClosureResponse> => {
+    const { data } = await httpClient.post<ApiResponse<EarlyLoanClosureResponse>>(
+      `/members/${id}/close-loan`,
       payload,
     );
     return data.data;

@@ -48,6 +48,8 @@ export interface Member {
   cash_given?: string | number | null;
   weekly_installment?: string | number | null;
   immediate_collection?: string | number | null;
+  /** Total scheme duration in weeks (e.g. 18 weeks) */
+  total_weeks?: number | null;
   current_cycle?: LoanCycle | null;
   /** Number of Paid collection records — populated by backend bulk query */
   weeks_paid?: number;
@@ -90,4 +92,58 @@ export interface MemberFiltersState {
   status?: MemberStatus | 'All';
   group_id?: string;
   search?: string;
+}
+
+export interface EarlyLoanClosureQuote {
+  member_id: string;
+  member_name: string;
+  member_code?: string | null;
+  group_id: string;
+  group_name: string;
+  loan_cycle_id: string;
+  cycle_number: number;
+  scheme_id: string;
+  scheme_name: string;
+  loan_amount: number;
+  weekly_installment: number;
+  total_weeks: number;
+  weeks_paid: number;
+  remaining_weeks: number;
+  contractual_repayment: number;
+  total_paid_so_far: number;
+  early_closure_amount: number;
+  suggested_date: string;
+  is_eligible: boolean;
+  ineligibility_reason?: string | null;
+}
+
+export interface EarlyLoanClosureRequest {
+  settlement_date?: string;
+  collector_id?: string;
+  remarks?: string;
+}
+
+export interface EarlyLoanClosureResponse {
+  member_id: string;
+  member_name: string;
+  member_code?: string | null;
+  group_id: string;
+  group_name: string;
+  loan_cycle_id: string;
+  cycle_number: number;
+  settlement_date: string;
+  weeks_previously_paid: number;
+  weeks_settled_by_closure: number;
+  total_weeks: number;
+  weekly_installment: number;
+  total_contractual_amount: number;
+  amount_previously_paid: number;
+  early_closure_amount: number;
+  final_total_paid: number;
+  outstanding_amount: number;
+  member_status: string;
+  cycle_status: string;
+  receipt_id: string;
+  receipt_code?: string | null;
+  remarks?: string | null;
 }

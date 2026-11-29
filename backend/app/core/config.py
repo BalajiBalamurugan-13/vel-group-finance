@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     APP_NAME: str = "VEL Finance - Group Finance API"
     APP_VERSION: str = "1.0.0"
 
+    # Enforce atomic database RPC for early loan closures (prevents silent non-transactional fallback)
+    ENFORCE_ATOMIC_EARLY_CLOSURE: bool = False
+
     # ── Supabase ───────────────────────────────────────────────────────────────
     # Both are required for the Supabase client.
     # The application will raise a clear error if these are missing.

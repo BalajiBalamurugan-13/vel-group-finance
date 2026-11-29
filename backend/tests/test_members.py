@@ -8,7 +8,7 @@ and group dynamic recalculations.
 from datetime import date, timedelta
 from decimal import Decimal
 from unittest.mock import MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
@@ -205,22 +205,27 @@ def mock_db():
 
 def test_service_calculate_joined_week():
     service = MemberService(MagicMock())
-    start = date(2026, 8, 1)
 
-    # Joined on start date -> Week 1
-    assert service.calculate_joined_week(start, date(2026, 8, 1), 18) == 1
+    # Group started on Business Start Date (Sunday, BW 1)
+    bw1_start = date(2026, 8, 9)
+    assert service.calculate_joined_week(bw1_start, date(2026, 8, 9), 18) == 1
+    assert service.calculate_joined_week(bw1_start, date(2026, 8, 15), 18) == 1  # Sat of BW1 -> W1
+    assert service.calculate_joined_week(bw1_start, date(2026, 8, 16), 18) == 2  # Sun of BW2 -> W2
+    assert service.calculate_joined_week(bw1_start, date(2026, 9, 6), 18) == 5   # Sun of BW5 -> W5
+    assert service.calculate_joined_week(bw1_start, bw1_start + timedelta(days=200), 18) == 18
 
-    # Joined 6 days later (within week 1) -> Week 1
-    assert service.calculate_joined_week(start, date(2026, 8, 7), 18) == 1
+    # Mid-week group start (Wednesday 2026-10-21, BW 11 -> group-relative W1)
+    midweek_start = date(2026, 10, 21)
+    assert service.calculate_joined_week(midweek_start, date(2026, 10, 20), 18) == 1  # Before start -> W1
+    assert service.calculate_joined_week(midweek_start, date(2026, 10, 21), 18) == 1  # Start day -> W1
+    assert service.calculate_joined_week(midweek_start, date(2026, 10, 24), 18) == 1  # Same Sun-Sat week -> W1
+    assert service.calculate_joined_week(midweek_start, date(2026, 10, 25), 18) == 2  # Following Sun (BW12) -> W2
+    assert service.calculate_joined_week(midweek_start, date(2026, 11, 4), 18) == 3   # Late joiner BW13 -> W3
 
-    # Joined 7 days later (Week 2) -> Week 2
-    assert service.calculate_joined_week(start, date(2026, 8, 8), 18) == 2
-
-    # Joined 28 days later (Week 5) -> Week 5
-    assert service.calculate_joined_week(start, date(2026, 8, 29), 18) == 5
-
-    # Late joining beyond total weeks -> clamped to total_weeks
-    assert service.calculate_joined_week(start, start + timedelta(days=200), 18) == 18
+    # Later global business week group (BW 13 start) still assigns W1 in its first week
+    later_bw_start = date(2026, 11, 4)
+    assert service.calculate_joined_week(later_bw_start, date(2026, 11, 4), 18) == 1
+    assert service.calculate_joined_week(later_bw_start, date(2026, 11, 7), 18) == 1
 
 
 def test_service_calculate_immediate_collection():
@@ -686,3 +691,214 @@ def test_service_create_member_draft_group_no_loan_records(mock_db):
     assert result is not None
     assert "loan_cycles" not in inserted_tables, "No loan_cycles insert for Draft member"
     assert "loan_transactions" not in inserted_tables, "No loan_transactions insert for Draft member"
+
+
+def test_service_update_member_joined_date_recalculates_joined_week(mock_db):
+    """Correcting joined_date recalculates joined_week relative to current group start_date."""
+    service = MemberService(mock_db)
+    cur_member = {
+        **MOCK_MEMBER,
+        "group_id": MOCK_GROUP_ID,
+        "joined_date": "2026-10-21",
+        "joined_week": 11,
+        "group": {
+            "id": MOCK_GROUP_ID,
+            "group_name": "GRP-0060",
+            "location": "KVN",
+            "status": "Active",
+            "start_date": "2026-10-21",
+            "scheme_id": MOCK_SCHEME_ID,
+            "scheme": {"total_weeks": 18},
+        },
+    }
+
+    captured_updates = []
+
+    def table_router(table_name):
+        mock_tbl = MagicMock()
+        if table_name == "members":
+            mock_tbl.select.return_value.eq.return_value.execute.return_value = MagicMock(data=[cur_member])
+            def capture_update(payload):
+                captured_updates.append(payload)
+                chain = MagicMock()
+                chain.eq.return_value.execute.return_value = MagicMock(
+                    data=[{**cur_member, **payload}]
+                )
+                return chain
+            mock_tbl.update.side_effect = capture_update
+        return mock_tbl
+
+    mock_db.table.side_effect = table_router
+
+    # Same group start 2026-10-21 (Wed, BW11), corrected joined_date 2026-11-01 (Sun, BW13) -> W3
+    result = service.update_member(
+        UUID(MOCK_MEMBER_ID),
+        MemberUpdate(joined_date=date(2026, 11, 1)),
+    )
+    assert len(captured_updates) == 1
+    assert captured_updates[0]["joined_date"] == "2026-11-01"
+    assert captured_updates[0]["joined_week"] == 3
+    assert result["joined_week"] == 3
+
+
+def test_service_update_member_group_transfer_recalculates_joined_week(mock_db):
+    """Transferring a member to another Active group recalculates joined_week vs target start_date."""
+    service = MemberService(mock_db)
+    target_gid = str(uuid4())
+    cur_member = {
+        **MOCK_MEMBER,
+        "group_id": MOCK_GROUP_ID,
+        "joined_date": "2026-10-25",  # Sun BW 12
+        "joined_week": 1,
+        "group": {
+            "id": MOCK_GROUP_ID,
+            "group_name": "Old Group",
+            "location": "PTM",
+            "status": "Active",
+            "start_date": "2026-10-25",
+            "scheme_id": MOCK_SCHEME_ID,
+            "scheme": {"total_weeks": 18},
+        },
+    }
+    target_group = {
+        "id": target_gid,
+        "group_name": "Target Group",
+        "location": "KVN",
+        "status": "Active",
+        "start_date": "2026-10-12",  # Mon BW 10 -> 2026-10-25 (BW 12) is W3
+        "scheme_id": MOCK_SCHEME_ID,
+        "scheme": {"total_weeks": 18},
+    }
+
+    captured_updates = []
+
+    def table_router(table_name):
+        mock_tbl = MagicMock()
+        if table_name == "members":
+            mock_tbl.select.return_value.eq.return_value.execute.return_value = MagicMock(data=[cur_member])
+            def capture_update(payload):
+                captured_updates.append(payload)
+                chain = MagicMock()
+                chain.eq.return_value.execute.return_value = MagicMock(
+                    data=[{**cur_member, **payload}]
+                )
+                return chain
+            mock_tbl.update.side_effect = capture_update
+        elif table_name == "groups":
+            mock_tbl.select.return_value.eq.return_value.execute.return_value = MagicMock(data=[target_group])
+        return mock_tbl
+
+    mock_db.table.side_effect = table_router
+
+    result = service.update_member(
+        UUID(MOCK_MEMBER_ID),
+        MemberUpdate(group_id=UUID(target_gid)),
+    )
+    assert captured_updates[0]["group_id"] == target_gid
+    assert captured_updates[0]["joined_week"] == 3
+    assert result["joined_week"] == 3
+
+
+def test_service_update_member_transfer_and_joined_date_together(mock_db):
+    """Changing both group_id and joined_date uses the new joined_date and new target group."""
+    service = MemberService(mock_db)
+    target_gid = str(uuid4())
+    cur_member = {
+        **MOCK_MEMBER,
+        "group_id": MOCK_GROUP_ID,
+        "joined_date": "2026-10-12",
+        "joined_week": 3,
+        "group": {
+            "id": MOCK_GROUP_ID,
+            "group_name": "Old Group",
+            "location": "PTM",
+            "status": "Active",
+            "start_date": "2026-10-12",
+            "scheme_id": MOCK_SCHEME_ID,
+            "scheme": {"total_weeks": 18},
+        },
+    }
+    target_group = {
+        "id": target_gid,
+        "group_name": "New Group",
+        "location": "KVN",
+        "status": "Active",
+        "start_date": "2026-11-04",  # Wed BW 13
+        "scheme_id": MOCK_SCHEME_ID,
+        "scheme": {"total_weeks": 18},
+    }
+
+    captured_updates = []
+
+    def table_router(table_name):
+        mock_tbl = MagicMock()
+        if table_name == "members":
+            mock_tbl.select.return_value.eq.return_value.execute.return_value = MagicMock(data=[cur_member])
+            def capture_update(payload):
+                captured_updates.append(payload)
+                chain = MagicMock()
+                chain.eq.return_value.execute.return_value = MagicMock(
+                    data=[{**cur_member, **payload}]
+                )
+                return chain
+            mock_tbl.update.side_effect = capture_update
+        elif table_name == "groups":
+            mock_tbl.select.return_value.eq.return_value.execute.return_value = MagicMock(data=[target_group])
+        return mock_tbl
+
+    mock_db.table.side_effect = table_router
+
+    result = service.update_member(
+        UUID(MOCK_MEMBER_ID),
+        MemberUpdate(group_id=UUID(target_gid), joined_date=date(2026, 11, 7)),
+    )
+    assert captured_updates[0]["joined_date"] == "2026-11-07"
+    assert captured_updates[0]["joined_week"] == 1
+    assert result["joined_week"] == 1
+
+
+def test_service_update_member_unrelated_fields_preserve_joined_week(mock_db):
+    """Unrelated profile edits must never overwrite historical joined_week (e.g., M-0076)."""
+    service = MemberService(mock_db)
+    cur_member = {
+        **MOCK_MEMBER,
+        "member_code": "M-0076",
+        "group_id": MOCK_GROUP_ID,
+        "joined_date": "2026-09-30",
+        "joined_week": 1,
+        "group": {
+            "id": MOCK_GROUP_ID,
+            "group_name": "Historical Group",
+            "location": "PTM",
+            "status": "Active",
+            "start_date": "2026-09-20",
+            "scheme_id": MOCK_SCHEME_ID,
+            "scheme": {"total_weeks": 18},
+        },
+    }
+
+    captured_updates = []
+
+    def table_router(table_name):
+        mock_tbl = MagicMock()
+        if table_name == "members":
+            mock_tbl.select.return_value.eq.return_value.execute.return_value = MagicMock(data=[cur_member])
+            def capture_update(payload):
+                captured_updates.append(payload)
+                chain = MagicMock()
+                chain.eq.return_value.execute.return_value = MagicMock(
+                    data=[{**cur_member, **payload}]
+                )
+                return chain
+            mock_tbl.update.side_effect = capture_update
+        return mock_tbl
+
+    mock_db.table.side_effect = table_router
+
+    result = service.update_member(
+        UUID(MOCK_MEMBER_ID),
+        MemberUpdate(member_name="Kavitha Updated", remarks="Verified"),
+    )
+    assert captured_updates == [{"member_name": "Kavitha Updated", "remarks": "Verified"}]
+    assert "joined_week" not in captured_updates[0]
+    assert result["joined_week"] == 1

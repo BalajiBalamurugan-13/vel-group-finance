@@ -191,23 +191,26 @@ export function RecordWholeWeekModal({
   }, []);
 
   // Computed values considering overrides
-  const { effectiveTotal, payingCount, zeroCount } = useMemo(() => {
+  const { effectiveTotal, payingCount, zeroCount, zeroMembers } = useMemo(() => {
     if (!preview?.eligible_members) {
       return {
         effectiveTotal: Number(preview?.total_pending_amount ?? 0),
         payingCount: preview?.eligible_members_count ?? 0,
         zeroCount: 0,
+        zeroMembers: [] as { member_name: string; group_name: string }[],
       };
     }
     let total = 0;
     let paying = 0;
     let zeros = 0;
+    const zeroList: { member_name: string; group_name: string }[] = [];
     for (const m of preview.eligible_members) {
       const rawOverride = memberAmounts[m.member_id];
       if (rawOverride !== undefined) {
         const overrideAmt = parseFloat(rawOverride);
         if (isNaN(overrideAmt) || overrideAmt <= 0) {
           zeros++;
+          zeroList.push({ member_name: m.member_name, group_name: m.group_name });
         } else {
           total += overrideAmt;
           paying++;
@@ -218,7 +221,7 @@ export function RecordWholeWeekModal({
         paying++;
       }
     }
-    return { effectiveTotal: total, payingCount: paying, zeroCount: zeros };
+    return { effectiveTotal: total, payingCount: paying, zeroCount: zeros, zeroMembers: zeroList };
   }, [preview?.eligible_members, memberAmounts]);
 
   const handleConfirm = async () => {
@@ -712,6 +715,31 @@ export function RecordWholeWeekModal({
                   ))}
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Pre-submission Zero-Payment Alert */}
+          {zeroCount > 0 && (
+            <div className="rounded-xl bg-amber-50 border border-amber-200/80 p-3 text-xs text-amber-900 space-y-1.5">
+              <div className="flex items-center gap-1.5 font-semibold text-amber-800">
+                <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" />
+                <span>
+                  {language === 'ta'
+                    ? `${zeroCount} வாடிக்கையாளர்(கள்) ₹0 என அமைக்கப்பட்டுள்ளனர் — வசூல் தவிர்க்கப்படும்`
+                    : `${zeroCount} customer(s) set to ₹0 — will be skipped`}
+                </span>
+              </div>
+              <div className="text-[11px] text-amber-800">
+                <span className="font-medium">
+                  {language === 'ta' ? 'தவிர்க்கப்படும் உறுப்பினர்கள்' : 'Skipped members'}:
+                </span>{' '}
+                {zeroMembers.map((m) => `${m.member_name} (${m.group_name})`).join(', ')}
+              </div>
+              <div className="text-[10px] text-amber-700 italic">
+                {language === 'ta'
+                  ? 'இவர்களுக்கு ₹0 வசூல் பதிவு செய்யப்படாது, தவணை வாரம் நிலுவையிலேயே இருக்கும்.'
+                  : 'Zero-payment rule preserved: No collection rows created; their installment week remains pending.'}
+              </div>
             </div>
           )}
 

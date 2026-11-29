@@ -174,9 +174,19 @@ class ProfitService:
         total_outstanding = Decimal("0.00")
         for cid, info in cycle_info.items():
             if info["status"] == "Active":
-                paid_count = cycle_paid_counts.get(cid, 0)
-                remaining_weeks = max(0, info["total_weeks"] - paid_count)
-                total_outstanding += Decimal(remaining_weeks) * info["weekly_installment"]
+                cycle_paid = cycle_paid_amounts.get(cid, Decimal("0.00"))
+                inst = info["weekly_installment"]
+                if cycle_paid > Decimal("0.00") and inst > Decimal("0.00"):
+                    calc_weeks = int((cycle_paid + Decimal("0.01")) // inst)
+                    paid_count = min(info["total_weeks"], calc_weeks)
+                else:
+                    paid_count = min(info["total_weeks"], cycle_paid_counts.get(cid, 0))
+                if cycle_paid > Decimal("0.00") and inst > Decimal("0.00"):
+                    contractual = Decimal(info["total_weeks"]) * inst
+                    total_outstanding += max(Decimal("0.00"), contractual - cycle_paid)
+                else:
+                    remaining_weeks = max(0, info["total_weeks"] - paid_count)
+                    total_outstanding += Decimal(remaining_weeks) * inst
 
         # Calculate Principal Recovery per Section 21
         principal_recovered = Decimal("0.00")

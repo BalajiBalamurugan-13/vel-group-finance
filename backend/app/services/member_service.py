@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 import logging
 from typing import Optional
@@ -7,6 +7,7 @@ from uuid import UUID
 from fastapi import HTTPException
 from supabase import Client
 
+from app.core.business_week import BUSINESS_START_DATE, get_business_week
 from app.core.finance_calc import get_effective_weekly_installment
 from app.schemas.member import (
     MemberCreate,
@@ -36,6 +37,26 @@ class MemberService:
     def __init__(self, db: Client):
         self.db = db
 
+    def _parse_date(self, raw_date: object) -> Optional[date]:
+        """Normalizes a date object or ISO string into a date."""
+        if raw_date is None:
+            return None
+        if isinstance(raw_date, date):
+            return raw_date
+        return date.fromisoformat(str(raw_date)[:10])
+
+    def _resolve_joined_week(self, group: dict, joined_date: Optional[date]) -> int:
+        """
+        Resolves the group-relative joined_week for a member given a group dict
+        and effective joined_date. Draft groups always start at Week 1.
+        """
+        group_start = self._parse_date(group.get("start_date"))
+        if group.get("status") == "Active" and group_start and joined_date:
+            scheme = group.get("scheme") or {}
+            total_weeks = int(scheme.get("total_weeks", 10))
+            return self.calculate_joined_week(group_start, joined_date, total_weeks)
+        return 1
+
     def calculate_joined_week(
         self,
         group_start_date: Optional[date],
@@ -43,15 +64,26 @@ class MemberService:
         total_weeks: int,
     ) -> int:
         """
-        Calculates the week number when a member joins an active group.
-        Per docs/05_BUSINESS_FORMULAS.md Formula 6 and 15.
-        Week 1 = start of group.
+        Calculates the group-relative week number (1..total_weeks) when a member
+        joins an Active group using Sunday-to-Saturday business-week boundaries.
+        Week 1 = business week containing group_start_date.
         """
         if not group_start_date or joined_date <= group_start_date:
             return 1
 
-        days_diff = (joined_date - group_start_date).days
-        week_num = (days_diff // 7) + 1
+        if group_start_date >= BUSINESS_START_DATE:
+            start_b_week = get_business_week(group_start_date)
+            joined_b_week = get_business_week(joined_date)
+            week_num = (joined_b_week - start_b_week) + 1
+        else:
+            start_sunday = group_start_date - timedelta(
+                days=(group_start_date.weekday() + 1) % 7
+            )
+            joined_sunday = joined_date - timedelta(
+                days=(joined_date.weekday() + 1) % 7
+            )
+            week_num = ((joined_sunday - start_sunday).days // 7) + 1
+
         return max(1, min(week_num, total_weeks))
 
     def calculate_immediate_collection(
@@ -146,21 +178,31 @@ class MemberService:
 
         for m in members:
             mid = str(m["id"])
-            weeks_paid = progress.get(mid, {}).get("weeks_paid", 0)
-            m["weeks_paid"] = weeks_paid
-            m["total_paid_amount"] = float(
-                progress.get(mid, {}).get("total_paid_amount", Decimal("0.00"))
-            )
-            # Authoritative Formula 5: Outstanding = remaining_installments × weekly_installment
-            # (Only Active members contribute to outstanding; Completed/Closed = 0.0)
-            if m.get("status") == "Active":
-                group = m.get("group") or {}
-                scheme = group.get("scheme") or {}
-                total_wks = int(scheme.get("total_weeks") or 0)
-                weekly_inst = get_effective_weekly_installment(group, scheme)
-                remaining = max(0, total_wks - weeks_paid)
-                m["outstanding_amount"] = float(Decimal(remaining) * weekly_inst)
+            raw_weeks = progress.get(mid, {}).get("weeks_paid", 0)
+            total_paid = progress.get(mid, {}).get("total_paid_amount", Decimal("0.00"))
+            m["total_paid_amount"] = float(total_paid)
+            group = m.get("group") or {}
+            scheme = group.get("scheme") or {}
+            total_wks = int(scheme.get("total_weeks") or 18)
+            m["total_weeks"] = total_wks
+            weekly_inst = get_effective_weekly_installment(group, scheme)
+
+            if total_paid > Decimal("0.00") and weekly_inst > Decimal("0.00"):
+                calc_weeks = int((total_paid + Decimal("0.01")) // weekly_inst)
+                weeks_paid = min(total_wks, calc_weeks)
             else:
+                weeks_paid = min(total_wks, raw_weeks)
+
+            if m.get("status") == "Active":
+                m["weeks_paid"] = weeks_paid
+                contractual_total = Decimal(total_wks) * weekly_inst
+                if total_paid > Decimal("0.00"):
+                    m["outstanding_amount"] = float(max(Decimal("0.00"), contractual_total - total_paid))
+                else:
+                    remaining = max(0, total_wks - weeks_paid)
+                    m["outstanding_amount"] = float(Decimal(remaining) * weekly_inst)
+            else:
+                m["weeks_paid"] = max(weeks_paid, total_wks) if m.get("status") == "Completed" else weeks_paid
                 m["outstanding_amount"] = 0.0
 
         return members
@@ -216,14 +258,28 @@ class MemberService:
         member["weeks_paid"] = weeks_paid
         member["total_paid_amount"] = float(total_paid)
 
-        if member.get("status") == "Active":
-            group = member.get("group") or {}
-            scheme = group.get("scheme") or {}
-            total_wks = int(scheme.get("total_weeks") or 0)
-            weekly_inst = get_effective_weekly_installment(group, scheme)
-            remaining = max(0, total_wks - weeks_paid)
-            member["outstanding_amount"] = float(Decimal(remaining) * weekly_inst)
+        group = member.get("group") or {}
+        scheme = group.get("scheme") or {}
+        total_wks = int(scheme.get("total_weeks") or 18)
+        member["total_weeks"] = total_wks
+        weekly_inst = get_effective_weekly_installment(group, scheme)
+
+        if total_paid > Decimal("0.00") and weekly_inst > Decimal("0.00"):
+            calc_weeks = int((total_paid + Decimal("0.01")) // weekly_inst)
+            weeks_paid = min(total_wks, calc_weeks)
         else:
+            weeks_paid = min(total_wks, len(paid_rows))
+
+        if member.get("status") == "Active":
+            member["weeks_paid"] = weeks_paid
+            contractual_total = Decimal(total_wks) * weekly_inst
+            if total_paid > Decimal("0.00"):
+                member["outstanding_amount"] = float(max(Decimal("0.00"), contractual_total - total_paid))
+            else:
+                remaining = max(0, total_wks - weeks_paid)
+                member["outstanding_amount"] = float(Decimal(remaining) * weekly_inst)
+        else:
+            member["weeks_paid"] = max(weeks_paid, total_wks) if member.get("status") == "Completed" else weeks_paid
             member["outstanding_amount"] = 0.0
 
         self._enrich_member_calculations(member)
@@ -285,23 +341,11 @@ class MemberService:
 
         # 3. Calculate joined_date and joined_week
         joined_date = data.joined_date or date.today()
-        total_weeks = int(scheme.get("total_weeks", 10))
 
         # joined_week is only meaningful for Active groups (loan already running).
         # For Draft groups every member starts at Week 1 because the group has not
         # started yet and there are no missed weeks.
-        if group_status == "Active" and group.get("start_date"):
-            raw_start = group["start_date"]
-            group_start = (
-                date.fromisoformat(raw_start)
-                if isinstance(raw_start, str)
-                else raw_start
-            )
-            joined_week = self.calculate_joined_week(
-                group_start, joined_date, total_weeks
-            )
-        else:
-            joined_week = 1
+        joined_week = self._resolve_joined_week(group, joined_date)
 
         # 4. Insert Member Record
         member_insert = {
@@ -380,13 +424,18 @@ class MemberService:
 
     def update_member(self, member_id: UUID, data: MemberUpdate) -> dict:
         """
-        Update member profile (name, phone, address, photo, nominee, id_proof, remarks).
-        group_id is immutable.
+        Update member profile, group assignment (group_id), or joined_date.
+        Recalculates joined_week only when group_id or joined_date changes,
+        preserving historical joined_week values on unrelated edits.
         """
         # Fast lookup of current member and group info (skips heavy loan_cycles/collections scans)
         cur_res = (
             self.db.table("members")
-            .select("id, phone_number, group_id, status, member_name, address, nominee, id_proof, remarks, group:groups(id, group_name, location, status, scheme:schemes(*))")
+            .select(
+                "id, phone_number, group_id, status, joined_date, joined_week, "
+                "member_name, address, nominee, id_proof, remarks, "
+                "group:groups(id, group_name, location, status, start_date, scheme_id, scheme:schemes(*))"
+            )
             .eq("id", str(member_id))
             .execute()
         )
@@ -395,6 +444,21 @@ class MemberService:
         current_member = cur_res.data[0]
 
         update_dict = data.model_dump(exclude_unset=True)
+        if update_dict.get("group_id") is None:
+            update_dict.pop("group_id", None)
+
+        current_joined_date = self._parse_date(current_member.get("joined_date"))
+        joined_date_changed = False
+        effective_joined_date = current_joined_date
+        if "joined_date" in update_dict:
+            if update_dict["joined_date"] is None:
+                update_dict.pop("joined_date")
+            else:
+                new_joined_date = self._parse_date(update_dict["joined_date"])
+                joined_date_changed = new_joined_date != current_joined_date
+                effective_joined_date = new_joined_date
+                update_dict["joined_date"] = new_joined_date.isoformat()
+
         if not update_dict:
             return current_member
 
@@ -428,7 +492,7 @@ class MemberService:
             if new_gid != str(current_member.get("group_id")):
                 g_res = (
                     self.db.table("groups")
-                    .select("id, group_name, location, status, scheme_id, scheme:schemes(*)")
+                    .select("id, group_name, location, status, start_date, scheme_id, scheme:schemes(*)")
                     .eq("id", new_gid)
                     .execute()
                 )
@@ -441,6 +505,12 @@ class MemberService:
                         detail=f"Cannot move member to a {target_group.get('status')} group.",
                     )
             update_dict["group_id"] = new_gid
+
+        if target_group is not None or joined_date_changed:
+            effective_group = target_group or current_member.get("group") or {}
+            update_dict["joined_week"] = self._resolve_joined_week(
+                effective_group, effective_joined_date
+            )
 
         response = (
             self.db.table("members")
@@ -561,6 +631,7 @@ class MemberService:
             scheme = group.get("scheme")
             if scheme:
                 member["scheme_name"] = scheme.get("scheme_name")
+                member["total_weeks"] = int(scheme.get("total_weeks") or 18)
                 loan_amt = Decimal(str(scheme.get("loan_amount", "0.00")))
                 note_cst = Decimal(str(scheme.get("note_cost", "0.00")))
                 weekly_inst = get_effective_weekly_installment(group, scheme)

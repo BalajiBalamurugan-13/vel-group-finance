@@ -38,13 +38,14 @@ class LoanRiskService:
         group_id: Optional[UUID] = None,
         risk_status: Optional[str] = None,
         search: Optional[str] = None,
+        as_of_date: Optional[date] = None,
     ) -> LoanRiskSummary:
         """
         Calculates overdue weeks and risk classification for all members with active loans.
         Overdue ≠ Loan Loss (Section 15 & 18).
         """
-        today = date.today()
-        current_b_week = get_current_business_week()
+        today = as_of_date or date.today()
+        current_b_week = get_business_week(today) if as_of_date else get_current_business_week()
 
         # 1. Fetch active members with joined group and scheme
         try:
@@ -137,33 +138,46 @@ class LoanRiskService:
             loan_amount = Decimal(str(scheme.get("loan_amount") or "10000.00"))
             joined_week = int(member.get("joined_week") or 1)
 
-            # Expected weeks calculation
-            # Based on group's start_date
+            # Expected weeks calculation based on group's start_date and scheduled weekday
             group_start_raw = group.get("start_date")
             if group_start_raw:
                 if isinstance(group_start_raw, str):
                     g_start = date.fromisoformat(group_start_raw[:10])
                 else:
                     g_start = group_start_raw
-                g_start_week = get_business_week(g_start)
-                elapsed_weeks = (current_b_week - g_start_week) + 1
+                if today < g_start:
+                    elapsed_weeks = 0
+                else:
+                    g_start_week = get_business_week(g_start)
+                    elapsed_weeks = (current_b_week - g_start_week) + 1
+                    # A week is not due yet if the group's scheduled weekday
+                    # has not arrived within the Sun-Sat business week.
+                    today_week_day = (today.weekday() + 1) % 7
+                    sched_week_day = (g_start.weekday() + 1) % 7
+                    if today_week_day < sched_week_day:
+                        elapsed_weeks -= 1
             else:
                 elapsed_weeks = 1
 
             if elapsed_weeks < 1:
                 expected_weeks_paid = 0
             else:
-                # Active weeks since member joined
-                weeks_since_joined = max(0, elapsed_weeks - (joined_week - 1))
-                expected_weeks_paid = min(total_weeks, weeks_since_joined)
+                # Per BR-022 / Formula 6, a genuine late joiner owes Weeks 1..joined_week
+                # backlog on join and continues weekly through elapsed_weeks.
+                expected_weeks_paid = min(total_weeks, max(elapsed_weeks, joined_week))
 
             # Actual paid collections
             paid_list = cycle_collections.get(cid, [])
-            actual_weeks_paid = len(paid_list)
+            raw_coll_count = len(paid_list)
             total_paid_amount = sum(
                 (Decimal(str(p.get("amount_paid") or "0.00")) for p in paid_list),
                 Decimal("0.00"),
             )
+            if total_paid_amount > Decimal("0.00") and weekly_installment > Decimal("0.00"):
+                calc_weeks = int((total_paid_amount + Decimal("0.01")) // weekly_installment)
+                actual_weeks_paid = min(total_weeks, calc_weeks)
+            else:
+                actual_weeks_paid = min(total_weeks, raw_coll_count)
 
             # Last payment date
             last_payment_date: Optional[date] = None
@@ -174,13 +188,17 @@ class LoanRiskService:
                 else:
                     last_payment_date = p_date_raw
 
-            # Weeks overdue
+            # Weeks overdue & monetary amounts
             weeks_overdue = max(0, expected_weeks_paid - actual_weeks_paid)
-            overdue_amt = Decimal(weeks_overdue) * weekly_installment
-
-            # Outstanding = (total_weeks - actual_weeks_paid) * weekly_installment
-            remaining_installments = max(0, total_weeks - actual_weeks_paid)
-            outstanding_amt = Decimal(remaining_installments) * weekly_installment
+            if total_paid_amount > Decimal("0.00") and weekly_installment > Decimal("0.00"):
+                expected_due_total = Decimal(expected_weeks_paid) * weekly_installment
+                overdue_amt = max(Decimal("0.00"), expected_due_total - total_paid_amount)
+                contractual_total = Decimal(total_weeks) * weekly_installment
+                outstanding_amt = max(Decimal("0.00"), contractual_total - total_paid_amount)
+            else:
+                overdue_amt = Decimal(weeks_overdue) * weekly_installment
+                remaining_installments = max(0, total_weeks - actual_weeks_paid)
+                outstanding_amt = Decimal(remaining_installments) * weekly_installment
 
             # Determine risk status per Section 18:
             # Current: 0 overdue

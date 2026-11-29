@@ -52,9 +52,10 @@ class MemberCreate(MemberBase):
 class MemberUpdate(BaseModel):
     """
     Attributes that can be updated for a member.
-    Supports reassigning member to another group (group_id).
+    Supports reassigning member to another group (group_id) and correcting joined_date.
     """
     group_id: Optional[UUID] = None
+    joined_date: Optional[date] = None
     member_name: Optional[str] = Field(None, min_length=1, max_length=255)
     phone_number: Optional[str] = Field(None, min_length=10, max_length=10)
     address: Optional[str] = Field(None, min_length=1)
@@ -144,11 +145,80 @@ class MemberResponse(MemberBase):
     cash_given: Optional[Decimal] = None
     weekly_installment: Optional[Decimal] = None
     immediate_collection: Optional[Decimal] = None
+    total_weeks: Optional[int] = None
     weeks_paid: Optional[int] = 0
     total_paid_amount: Optional[Decimal] = None
     outstanding_amount: Optional[Decimal] = None
     current_cycle: Optional[LoanCycleResponse] = None
     created_at: datetime
     updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class EarlyLoanClosureQuote(BaseModel):
+    """Authoritative preview and quote for early loan closure."""
+    member_id: UUID
+    member_name: str
+    member_code: Optional[str] = None
+    group_id: UUID
+    group_name: str
+    loan_cycle_id: UUID
+    cycle_number: int
+    scheme_id: UUID
+    scheme_name: str
+    loan_amount: Decimal
+    weekly_installment: Decimal
+    total_weeks: int
+    weeks_paid: int
+    remaining_weeks: int
+    contractual_repayment: Decimal
+    total_paid_so_far: Decimal
+    early_closure_amount: Decimal
+    suggested_date: date
+    is_eligible: bool
+    ineligibility_reason: Optional[str] = None
+
+    model_config = {"from_attributes": True}
+
+
+class EarlyLoanClosureRequest(BaseModel):
+    """Payload to record an early loan closure."""
+    settlement_date: Optional[date] = None
+    collector_id: Optional[UUID] = None
+    remarks: Optional[str] = None
+
+    @field_validator("settlement_date")
+    @classmethod
+    def validate_settlement_date(cls, v: Optional[date]) -> Optional[date]:
+        if v is not None and v > date.today():
+            raise ValueError("Settlement date cannot be in the future.")
+        return v
+
+
+class EarlyLoanClosureResponse(BaseModel):
+    """Authoritative response after recording early loan closure."""
+    member_id: UUID
+    member_name: str
+    member_code: Optional[str] = None
+    group_id: UUID
+    group_name: str
+    loan_cycle_id: UUID
+    cycle_number: int
+    settlement_date: date
+    weeks_previously_paid: int
+    weeks_settled_by_closure: int
+    total_weeks: int
+    weekly_installment: Decimal
+    total_contractual_amount: Decimal
+    amount_previously_paid: Decimal
+    early_closure_amount: Decimal
+    final_total_paid: Decimal
+    outstanding_amount: Decimal
+    member_status: str
+    cycle_status: str
+    receipt_id: UUID
+    receipt_code: Optional[str] = None
+    remarks: Optional[str] = None
 
     model_config = {"from_attributes": True}
