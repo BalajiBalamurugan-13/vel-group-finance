@@ -24,3 +24,7 @@ build/
 Thumbs.db
 
 supabase/.temp/
+
+# Local diagnostic scripts & DB backup snapshots
+backend/scripts/
+supabase/corrections/*.json
