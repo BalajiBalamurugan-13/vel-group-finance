@@ -11,10 +11,12 @@ import {
   Clock,
   Sparkles,
   Users,
+  Search,
 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { formatCurrency } from '@/utils/format';
 import { useGroups } from '@/features/groups';
+import { usePlacesRoute, sortGroupsByRoute } from '@/features/places';
 import {
   useRecordWeekPreview,
   useRecordWholeWeek,
@@ -80,14 +82,16 @@ export function RecordWholeWeekModal({
   const [selectedDate, setSelectedDate] = useState<string>(getToday);
   const [remarks, setRemarks] = useState<string>('');
   const [showGroupsBreakdown, setShowGroupsBreakdown] = useState<boolean>(false);
-  const [showMemberList, setShowMemberList] = useState<boolean>(false);
+  const [showMemberList, setShowMemberList] = useState<boolean>(true);
+  const [memberSearch, setMemberSearch] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   // Per-member amount overrides: member_id -> amount string ('' = use default; '0' = skip)
   const [memberAmounts, setMemberAmounts] = useState<Record<string, string>>({});
 
-  // Fetch all active groups to allow day-based filtering
+  // Fetch all active groups to allow day-based filtering and route ordering
   const { data: allGroups = [] } = useGroups({ status: 'Active' });
+  const { places } = usePlacesRoute();
 
   /** Groups that collect on a given day of week (0=Sun..6=Sat). */
   const groupsByDay = useMemo(() => {
@@ -148,7 +152,8 @@ export function RecordWholeWeekModal({
     if (isOpen) {
       setErrorMessage(null);
       setShowGroupsBreakdown(false);
-      setShowMemberList(false);
+      setShowMemberList(true);
+      setMemberSearch('');
     }
   }, [isOpen]);
 
@@ -160,6 +165,7 @@ export function RecordWholeWeekModal({
   const handleClose = () => {
     setErrorMessage(null);
     setMemberAmounts({});
+    setMemberSearch('');
     onClose();
   };
 
@@ -223,6 +229,106 @@ export function RecordWholeWeekModal({
     }
     return { effectiveTotal: total, payingCount: paying, zeroCount: zeros, zeroMembers: zeroList };
   }, [preview?.eligible_members, memberAmounts]);
+
+  const normalizedSearch = memberSearch.trim().toLowerCase();
+
+  // Group eligible members by group_id, sorted by route & group order, with members sorted in order within each group
+  const orderedGroupsWithMembers = useMemo(() => {
+    if (!preview?.eligible_members?.length) return [];
+
+    const groupInfoMap = new Map(allGroups.map((g) => [g.id, g]));
+    const buckets = new Map<
+      string,
+      {
+        group_id: string;
+        group_name: string;
+        location?: string | null;
+        group_code?: string | null;
+        members: EligibleMemberPreview[];
+      }
+    >();
+
+    for (const m of preview.eligible_members) {
+      const groupMeta = groupInfoMap.get(m.group_id);
+      let bucket = buckets.get(m.group_id);
+      if (!bucket) {
+        bucket = {
+          group_id: m.group_id,
+          group_name: groupMeta?.group_name || m.group_name,
+          location: groupMeta?.location ?? m.location,
+          group_code: groupMeta?.group_code ?? null,
+          members: [],
+        };
+        buckets.set(m.group_id, bucket);
+      }
+      bucket.members.push(m);
+    }
+
+    const sortedBuckets = sortGroupsByRoute(Array.from(buckets.values()), places);
+
+    for (const bucket of sortedBuckets) {
+      bucket.members.sort((a, b) => {
+        const codeA = a.member_code?.trim() || '';
+        const codeB = b.member_code?.trim() || '';
+        if (codeA && codeB) {
+          const cmp = codeA.localeCompare(codeB, undefined, {
+            numeric: true,
+            sensitivity: 'base',
+          });
+          if (cmp !== 0) return cmp;
+        } else if (codeA !== codeB) {
+          return codeA ? -1 : 1;
+        }
+        return a.member_name.localeCompare(b.member_name, undefined, {
+          numeric: true,
+          sensitivity: 'base',
+        });
+      });
+    }
+
+    return sortedBuckets;
+  }, [preview?.eligible_members, allGroups, places]);
+
+  const filteredGroupedMembers = useMemo(() => {
+    if (!normalizedSearch) return orderedGroupsWithMembers;
+
+    return orderedGroupsWithMembers
+      .map((group) => {
+        const groupMatches =
+          group.group_name.toLowerCase().includes(normalizedSearch) ||
+          (group.location?.toLowerCase().includes(normalizedSearch) ?? false);
+
+        if (groupMatches) {
+          return group;
+        }
+
+        const matchingMembers = group.members.filter(
+          (m) =>
+            m.member_name.toLowerCase().includes(normalizedSearch) ||
+            (m.member_code?.toLowerCase().includes(normalizedSearch) ?? false)
+        );
+
+        if (matchingMembers.length === 0) return null;
+        return { ...group, members: matchingMembers };
+      })
+      .filter((g): g is NonNullable<typeof g> => g !== null);
+  }, [orderedGroupsWithMembers, normalizedSearch]);
+
+  const filteredMemberCount = useMemo(() => {
+    return filteredGroupedMembers.reduce((sum, g) => sum + g.members.length, 0);
+  }, [filteredGroupedMembers]);
+
+  const sortedGroupBreakdown = useMemo(() => {
+    if (!preview?.groups?.length) return [];
+    const groupInfoMap = new Map(allGroups.map((g) => [g.id, g]));
+    return sortGroupsByRoute(
+      preview.groups.map((g) => ({
+        ...g,
+        group_code: groupInfoMap.get(g.group_id)?.group_code ?? null,
+      })),
+      places
+    );
+  }, [preview?.groups, allGroups, places]);
 
   const handleConfirm = async () => {
     if (!preview) return;
@@ -574,6 +680,45 @@ export function RecordWholeWeekModal({
 
               {showMemberList && (
                 <div className="bg-surface">
+                  {/* Search Customer Input (at top of list) */}
+                  <div className="px-3 py-2.5 border-b border-border bg-surface">
+                    <div className="relative flex items-center">
+                      <Search className="w-4 h-4 text-secondary-400 absolute left-3 pointer-events-none" />
+                      <input
+                        id="bulk-member-search"
+                        type="text"
+                        value={memberSearch}
+                        onChange={(e) => setMemberSearch(e.target.value)}
+                        placeholder={
+                          language === 'ta'
+                            ? 'வாடிக்கையாளர் பெயர், எண் அல்லது குழு தேடுக...'
+                            : 'Search customer name, code, or group...'
+                        }
+                        aria-label={
+                          language === 'ta' ? 'வாடிக்கையாளரைத் தேடு' : 'Search customer'
+                        }
+                        className="w-full h-9 pl-9 pr-8 rounded-lg border border-border bg-secondary-50/60 text-xs text-secondary-900 placeholder:text-secondary-400 focus:bg-surface focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20 transition-colors"
+                      />
+                      {memberSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setMemberSearch('')}
+                          className="absolute right-2 p-1 rounded-md text-secondary-400 hover:text-secondary-700 hover:bg-secondary-100 transition-colors"
+                          aria-label={language === 'ta' ? 'தேடலை அழி' : 'Clear search'}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    {normalizedSearch && (
+                      <p className="mt-1.5 text-[11px] text-secondary-500 px-0.5">
+                        {language === 'ta'
+                          ? `${filteredGroupedMembers.length} குழுக்களில் ${filteredMemberCount} / ${preview.eligible_members.length} வாடிக்கையாளர்கள்`
+                          : `Showing ${filteredMemberCount} of ${preview.eligible_members.length} customers across ${filteredGroupedMembers.length} group${filteredGroupedMembers.length === 1 ? '' : 's'}`}
+                      </p>
+                    )}
+                  </div>
+
                   {/* Quick Actions */}
                   <div className="flex items-center gap-2 px-4 py-2 border-b border-border bg-secondary-50/50">
                     <span className="text-[11px] text-secondary-500 mr-1">Quick set all to:</span>
@@ -593,70 +738,145 @@ export function RecordWholeWeekModal({
                     </button>
                   </div>
 
-                  <div className="max-h-64 overflow-y-auto divide-y divide-border">
-                    {preview.eligible_members.map((m: EligibleMemberPreview) => {
-                      const rawAmt = memberAmounts[m.member_id];
-                      const displayAmt = rawAmt !== undefined ? rawAmt : String(Number(m.weekly_installment));
-                      const parsedAmt = parseFloat(displayAmt);
-                      const isZero = !isNaN(parsedAmt) && parsedAmt <= 0;
-                      const isOverridden = rawAmt !== undefined;
-                      const isPartial = !isNaN(parsedAmt) && parsedAmt > 0 && parsedAmt < Number(m.weekly_installment);
-
-                      return (
-                        <div
-                          key={m.member_id}
-                          className={cn(
-                            'flex items-center justify-between px-4 py-2.5 text-xs transition-colors',
-                            isZero
-                              ? 'bg-secondary-50 opacity-60'
-                              : isOverridden
-                              ? 'bg-amber-50/50'
-                              : 'hover:bg-secondary-50/50'
-                          )}
+                  <div className="max-h-72 overflow-y-auto">
+                    {filteredGroupedMembers.length === 0 ? (
+                      <div className="py-8 px-4 text-center space-y-2">
+                        <p className="text-xs text-secondary-500">
+                          {language === 'ta'
+                            ? `"${memberSearch}" க்கு பொருந்தும் வாடிக்கையாளர்கள் இல்லை`
+                            : `No customers found matching "${memberSearch}"`}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setMemberSearch('')}
+                          className="text-xs font-semibold text-primary-600 hover:text-primary-700 underline"
                         >
-                          <div className="min-w-0 flex-1 pr-3">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              {m.member_code && (
-                                <span className="font-mono text-[10px] font-bold px-1 py-0.5 rounded bg-secondary-100 text-secondary-600">
-                                  {m.member_code}
-                                </span>
-                              )}
-                              <span className={cn('font-semibold truncate', isZero ? 'line-through text-secondary-400' : 'text-secondary-900')}>
-                                {m.member_name}
-                              </span>
-                              {isZero && (
-                                <span className="text-[10px] text-secondary-400 font-medium">skipped</span>
-                              )}
-                              {isPartial && (
-                                <span className="text-[10px] text-amber-700 font-semibold">partial</span>
-                              )}
-                            </div>
-                            <p className="text-[10px] text-secondary-400 mt-0.5 truncate">
-                              {m.group_name}{m.location ? ` · ${m.location}` : ''}
-                            </p>
-                          </div>
+                          {language === 'ta' ? 'தேடலை அழி' : 'Clear search'}
+                        </button>
+                      </div>
+                    ) : (
+                      filteredGroupedMembers.map((group, groupIdx) => {
+                        const groupTotal = group.members.reduce((sum, m) => {
+                          const raw = memberAmounts[m.member_id];
+                          if (raw !== undefined) {
+                            const val = parseFloat(raw);
+                            return sum + (isNaN(val) || val <= 0 ? 0 : val);
+                          }
+                          return sum + Number(m.weekly_installment);
+                        }, 0);
 
-                          <div className="flex items-center gap-1.5 flex-shrink-0">
-                            <span className="text-[11px] text-secondary-400">₹</span>
-                            <input
-                              type="number"
-                              step="10"
-                              min="0"
-                              value={displayAmt}
-                              onChange={(e) => updateMemberAmount(m.member_id, e.target.value)}
+                        return (
+                          <div key={group.group_id}>
+                            {/* Sticky Group Header */}
+                            <div
                               className={cn(
-                                'w-24 h-7 px-2 text-right font-mono font-bold text-xs border rounded-lg focus:ring-1 focus:ring-primary-500 focus:outline-none',
-                                isZero
-                                  ? 'border-secondary-200 bg-secondary-50 text-secondary-400'
-                                  : isOverridden
-                                  ? 'border-amber-300 bg-amber-50 text-amber-900'
-                                  : 'border-border bg-surface text-secondary-900'
+                                'sticky top-0 z-10 flex items-center justify-between gap-2 px-4 py-2 bg-secondary-100/95 backdrop-blur-xs border-b border-border',
+                                groupIdx > 0 && 'border-t'
                               )}
-                            />
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="inline-flex items-center justify-center min-w-[20px] h-5 px-1 rounded bg-primary-100 text-primary-700 font-mono text-[10px] font-bold flex-shrink-0">
+                                  {groupIdx + 1}
+                                </span>
+                                <span className="text-xs font-bold text-secondary-900 truncate">
+                                  {group.group_name}
+                                </span>
+                                {group.location && group.location !== group.group_name && (
+                                  <span className="text-[11px] text-secondary-500 truncate">
+                                    · {group.location}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-2 flex-shrink-0">
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-surface text-secondary-600 border border-border">
+                                  {group.members.length}
+                                </span>
+                                <span className="text-[11px] font-bold text-secondary-800 font-mono">
+                                  {formatCurrency(groupTotal)}
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Group's Ordered Members */}
+                            <div className="divide-y divide-border">
+                              {group.members.map((m: EligibleMemberPreview) => {
+                                const rawAmt = memberAmounts[m.member_id];
+                                const displayAmt =
+                                  rawAmt !== undefined ? rawAmt : String(Number(m.weekly_installment));
+                                const parsedAmt = parseFloat(displayAmt);
+                                const isZero = !isNaN(parsedAmt) && parsedAmt <= 0;
+                                const isOverridden = rawAmt !== undefined;
+                                const isPartial =
+                                  !isNaN(parsedAmt) &&
+                                  parsedAmt > 0 &&
+                                  parsedAmt < Number(m.weekly_installment);
+
+                                return (
+                                  <div
+                                    key={m.member_id}
+                                    className={cn(
+                                      'flex items-center justify-between px-4 py-2 text-xs transition-colors',
+                                      isZero
+                                        ? 'bg-secondary-50 opacity-60'
+                                        : isOverridden
+                                        ? 'bg-amber-50/50'
+                                        : 'hover:bg-secondary-50/50'
+                                    )}
+                                  >
+                                    <div className="min-w-0 flex-1 pr-3">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        {m.member_code && (
+                                          <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-secondary-100 text-secondary-600">
+                                            {m.member_code}
+                                          </span>
+                                        )}
+                                        <span
+                                          className={cn(
+                                            'font-semibold truncate',
+                                            isZero ? 'line-through text-secondary-400' : 'text-secondary-900'
+                                          )}
+                                        >
+                                          {m.member_name}
+                                        </span>
+                                        {isZero && (
+                                          <span className="text-[10px] text-secondary-400 font-medium">
+                                            skipped
+                                          </span>
+                                        )}
+                                        {isPartial && (
+                                          <span className="text-[10px] text-amber-700 font-semibold">
+                                            partial
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                                      <span className="text-[11px] text-secondary-400">₹</span>
+                                      <input
+                                        type="number"
+                                        step="10"
+                                        min="0"
+                                        value={displayAmt}
+                                        onChange={(e) => updateMemberAmount(m.member_id, e.target.value)}
+                                        className={cn(
+                                          'w-24 h-7 px-2 text-right font-mono font-bold text-xs border rounded-lg focus:ring-1 focus:ring-primary-500 focus:outline-none',
+                                          isZero
+                                            ? 'border-secondary-200 bg-secondary-50 text-secondary-400'
+                                            : isOverridden
+                                            ? 'border-amber-300 bg-amber-50 text-amber-900'
+                                            : 'border-border bg-surface text-secondary-900'
+                                        )}
+                                      />
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
                           </div>
-                        </div>
-                      );
-                    })}
+                        );
+                      })
+                    )}
                   </div>
                 </div>
               )}
@@ -689,7 +909,7 @@ export function RecordWholeWeekModal({
 
               {showGroupsBreakdown && (
                 <div className="max-h-56 overflow-y-auto divide-y divide-border bg-surface p-2">
-                  {preview.groups.map((g) => (
+                  {sortedGroupBreakdown.map((g) => (
                     <div
                       key={g.group_id}
                       className="py-2 px-3 flex items-center justify-between text-xs hover:bg-secondary-50/60 rounded-lg transition-colors"

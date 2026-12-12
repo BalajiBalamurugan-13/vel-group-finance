@@ -130,11 +130,15 @@ export function CollectionSheetPage() {
     return buildPlaceLookupMap(places);
   }, [places]);
 
-  // Group members by group_id
+  // Group active (non-completed) members by group_id
   const membersByGroupId = useMemo(() => {
     const map = new Map<string, Member[]>();
     for (const m of members) {
       if (!m.group_id) continue;
+      if (m.status !== 'Active') continue;
+      if (m.total_weeks != null && m.total_weeks > 0 && (m.weeks_paid ?? 0) >= m.total_weeks) {
+        continue;
+      }
       const list = map.get(m.group_id) || [];
       list.push(m);
       map.set(m.group_id, list);
@@ -142,15 +146,24 @@ export function CollectionSheetPage() {
     return map;
   }, [members]);
 
-  // Calculate total groups per weekday
+  // Exclude completed / empty groups that have no active members to collect from
+  const printableGroups = useMemo(() => {
+    return groups.filter((g) => {
+      if (g.status !== 'Active') return false;
+      const gMembers = membersByGroupId.get(g.id);
+      return Boolean(gMembers && gMembers.length > 0);
+    });
+  }, [groups, membersByGroupId]);
+
+  // Calculate total printable groups per weekday
   const groupCountsByDay = useMemo(() => {
     const counts: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 };
-    for (const g of groups) {
+    for (const g of printableGroups) {
       const d = getGroupDayOfWeek(g);
       counts[d] = (counts[d] || 0) + 1;
     }
     return counts;
-  }, [groups]);
+  }, [printableGroups]);
 
   // Handle day tab click: sets dayFilter and auto-syncs targetDate to upcoming day
   const handleSelectDay = (dayNum: number | -1) => {
@@ -169,11 +182,11 @@ export function CollectionSheetPage() {
     }
   };
 
-  // Filter groups by collection day
+  // Filter printable groups by collection day
   const dayFilteredGroups = useMemo(() => {
-    if (dayFilter === -1) return groups;
-    return groups.filter((g) => getGroupDayOfWeek(g) === dayFilter);
-  }, [groups, dayFilter]);
+    if (dayFilter === -1) return printableGroups;
+    return printableGroups.filter((g) => getGroupDayOfWeek(g) === dayFilter);
+  }, [printableGroups, dayFilter]);
 
   // Categorize and sort groups into Morning and Evening according to Places & Route order
   const { morningGroups, eveningGroups } = useMemo(() => {
@@ -217,16 +230,19 @@ export function CollectionSheetPage() {
 
   // Count active members in the active groups
   const activeMembersCount = useMemo(() => {
-    return activeGroups.reduce((acc, g) => acc + (g.member_count ?? (membersByGroupId.get(g.id)?.length || 0)), 0);
+    return activeGroups.reduce((acc, g) => acc + (membersByGroupId.get(g.id)?.length || 0), 0);
   }, [activeGroups, membersByGroupId]);
 
   // Total weekly target amount for active groups
   const activeTotalTarget = useMemo(() => {
     return activeGroups.reduce((acc, g) => {
       const gMembers = membersByGroupId.get(g.id) || [];
-      const installment = g.weekly_installment || g.scheme?.weekly_installment || 760;
-      const count = g.member_count ?? (gMembers.length || 0);
-      return acc + count * installment;
+      const fallbackInstallment = g.weekly_installment || g.scheme?.weekly_installment || 760;
+      const groupSum = gMembers.reduce(
+        (sum, m) => sum + Number(m.weekly_installment || fallbackInstallment),
+        0,
+      );
+      return acc + groupSum;
     }, 0);
   }, [activeGroups, membersByGroupId]);
 
@@ -422,7 +438,7 @@ export function CollectionSheetPage() {
                   <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
                     dayFilter === -1 ? 'bg-secondary-950 text-secondary-200' : 'bg-secondary-200 text-secondary-700'
                   }`}>
-                    {groups.length} {language === 'ta' ? 'குழு' : 'grp'}
+                    {printableGroups.length} {language === 'ta' ? 'குழு' : 'grp'}
                   </span>
                 </button>
               </div>
@@ -625,7 +641,10 @@ export function CollectionSheetPage() {
                       const group = item.group;
                       const groupMembers = item.members || [];
                       const weeklyInstallment = group.weekly_installment || group.scheme?.weekly_installment || 760;
-                      const groupTarget = (group.member_count ?? (groupMembers.length || 0)) * weeklyInstallment;
+                      const groupTarget = groupMembers.reduce(
+                        (sum, m) => sum + Number(m.weekly_installment || weeklyInstallment),
+                        0,
+                      );
 
                       return (
                         <div
@@ -649,20 +668,31 @@ export function CollectionSheetPage() {
                               groupMembers.map((member, slotIdx) => {
                                 const isLargeGroup = groupMembers.length >= 7;
                                 const isMediumGroup = groupMembers.length === 6;
-                                const nameTextSize = isLargeGroup ? 'text-[10px]' : isMediumGroup ? 'text-[11px]' : 'text-[11.5px]';
-                                const amountTextSize = isLargeGroup ? 'text-[10px]' : 'text-[11px]';
+                                const nameTextSize = isLargeGroup
+                                  ? 'text-[12px]'
+                                  : isMediumGroup
+                                  ? 'text-[13.5px]'
+                                  : 'text-[15px]';
+                                const amountTextSize = isLargeGroup
+                                  ? 'text-[10px]'
+                                  : isMediumGroup
+                                  ? 'text-[10.5px]'
+                                  : 'text-[11px]';
+                                const weekTextSize = isLargeGroup
+                                  ? 'text-[11.5px]'
+                                  : isMediumGroup
+                                  ? 'text-[12.5px]'
+                                  : 'text-[14px]';
                                 const weekNum = (member.weeks_paid ?? 0) + 1;
-                                const weekBadgeText = isLargeGroup
-                                  ? (language === 'ta' ? `வா${weekNum}` : `W${weekNum}`)
-                                  : (language === 'ta' ? `வாரம் ${weekNum}` : `Week ${weekNum}`);
+                                const weekBadgeText = `வாரம் ${weekNum}`;
 
                                 return (
                                   <div
                                     key={member.id || `member-${slotIdx}`}
-                                    className="flex-1 min-w-0 border-2 border-black rounded-sm px-1 py-0.5 flex flex-col justify-between bg-white overflow-hidden"
+                                    className="flex-1 min-w-0 border-2 border-black rounded-sm px-1.5 py-1 flex flex-col justify-between bg-white overflow-hidden"
                                   >
                                     <div
-                                      className={`font-black ${nameTextSize} leading-[1.15] text-black break-words print-elder-bold`}
+                                      className={`font-black ${nameTextSize} leading-[1.18] text-black break-words print-elder-bold`}
                                       style={{
                                         display: '-webkit-box',
                                         WebkitLineClamp: 2,
@@ -673,15 +703,21 @@ export function CollectionSheetPage() {
                                     >
                                       {slotIdx + 1}. {member.member_name}
                                     </div>
-                                    <div className="mt-auto pt-0.5 flex items-center justify-between border-t border-black shrink-0">
+                                    <div className="mt-auto pt-1 flex items-center justify-between gap-1 border-t border-black shrink-0">
                                       <div className="flex items-center gap-1 min-w-0">
-                                        <span className="w-3.5 h-3.5 border-2 border-black inline-block rounded-xs bg-white shrink-0" />
+                                        <span
+                                          className={`${
+                                            isLargeGroup ? 'w-3 h-3' : 'w-3.5 h-3.5'
+                                          } border-2 border-black inline-block rounded-xs bg-white shrink-0`}
+                                        />
                                         <span className={`font-black ${amountTextSize} text-black shrink-0 print-elder-bold`}>
                                           ₹{formatAmount(member.weekly_installment || weeklyInstallment)}
                                         </span>
                                       </div>
                                       {member.weeks_paid !== undefined && (
-                                        <span className="text-[10.5px] font-black text-black bg-gray-100 border-1.5 border-black px-1.5 py-0.2 rounded-xs shrink-0 print-elder-bold">
+                                        <span
+                                          className={`${weekTextSize} font-black text-black bg-gray-100 border border-black px-1.5 py-0.5 rounded-xs shrink-0 leading-none whitespace-nowrap print-elder-bold`}
+                                        >
                                           {weekBadgeText}
                                         </span>
                                       )}
