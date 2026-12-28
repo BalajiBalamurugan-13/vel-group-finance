@@ -47,16 +47,28 @@ export interface Member {
   note_cost?: string | number | null;
   cash_given?: string | number | null;
   weekly_installment?: string | number | null;
+  scheme_weekly_installment?: string | number | null;
+  contractual_repayment?: string | number | null;
   immediate_collection?: string | number | null;
   /** Total scheme duration in weeks (e.g. 18 weeks) */
   total_weeks?: number | null;
+  /** Total weeks under current installment schedule (e.g. 14 weeks at ₹1,000) */
+  scheduled_total_weeks?: number | null;
   current_cycle?: LoanCycle | null;
-  /** Number of Paid collection records — populated by backend bulk query */
+  /** Actual count of Paid collection records — populated by backend */
   weeks_paid?: number;
+  remaining_installments?: number | null;
+  next_installment_amount?: string | number | null;
+  final_installment_amount?: string | number | null;
+  next_week_number?: number | null;
+  is_final_installment?: boolean;
   /** Sum of amount_paid for Paid collections — populated by backend bulk query */
   total_paid_amount?: number;
-  /** Authoritative outstanding balance = (total_weeks - weeks_paid) * weekly_installment (Formula 5) */
+  /** Authoritative outstanding balance = max(0, contractual_repayment - total_paid_amount) */
   outstanding_amount?: string | number | null;
+  overpaid_amount?: string | number | null;
+  /** Authoritative completion % = min(100, cycle_paid / contractual_repayment * 100) */
+  completion_percentage?: number | null;
   created_at: string;
   updated_at: string;
 }

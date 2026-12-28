@@ -1,8 +1,9 @@
 /**
  * VEL Finance — Add Expense Modal
  * ===============================
- * Fast, intuitive modal to record operational business expenses.
- * Deducts directly from Available Cash on the Dashboard.
+ * Fast, intuitive modal to record operational business expenses and
+ * cash withdrawals (e.g., Lender Repayment).
+ * All entries deduct directly from Available Cash on the Dashboard.
  */
 import { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
@@ -11,8 +12,14 @@ import { X, Receipt, CheckCircle2 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { useLanguage } from '@/i18n';
+import { getIstToday } from '@/utils/format';
 import { useAddExpense, useUpdateExpense } from '../hooks/useExpenses';
-import type { Expense } from '../types';
+import {
+  LENDER_REPAYMENT_CATEGORY,
+  OPERATING_EXPENSE_CATEGORIES,
+  isLenderRepaymentCategory,
+  type Expense,
+} from '../types';
 
 interface AddExpenseModalProps {
   isOpen: boolean;
@@ -40,12 +47,13 @@ export function AddExpenseModal({
   const isPending = isAdding || isUpdating;
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayStr = getIstToday();
 
   const {
     register,
     handleSubmit,
     reset,
+    watch,
     formState: { errors },
   } = useForm<FormValues>({
     defaultValues: {
@@ -55,6 +63,9 @@ export function AddExpenseModal({
       category: 'General',
     },
   });
+
+  const selectedCategory = watch('category');
+  const isLenderRepayment = isLenderRepaymentCategory(selectedCategory);
 
   useEffect(() => {
     if (isOpen) {
@@ -82,6 +93,7 @@ export function AddExpenseModal({
   const onSubmit = async (values: FormValues) => {
     try {
       setErrorMsg(null);
+      const category = values.category || 'General';
       if (expenseToEdit) {
         await updateExpense({
           id: expenseToEdit.id,
@@ -89,7 +101,7 @@ export function AddExpenseModal({
             amount: Number(values.amount),
             note: values.note.trim(),
             date: values.date,
-            category: values.category || 'General',
+            category,
           },
         });
       } else {
@@ -97,7 +109,7 @@ export function AddExpenseModal({
           amount: Number(values.amount),
           note: values.note.trim(),
           date: values.date,
-          category: values.category || 'General',
+          category,
         });
       }
       if (onSuccess) {
@@ -131,14 +143,14 @@ export function AddExpenseModal({
               <h2 id="add-expense-modal-title" className="text-base font-bold text-secondary-900">
                 {expenseToEdit
                   ? language === 'ta'
-                    ? 'செலவைத் திருத்து'
-                    : 'Edit Business Expense'
+                    ? 'செலவு / மீள்செலுத்தலைத் திருத்து'
+                    : 'Edit Expense / Withdrawal'
                   : t('expenses.addExpense') || 'Record Business Expense'}
               </h2>
               <p className="text-xs text-secondary-500 mt-0.5">
                 {expenseToEdit
                   ? language === 'ta'
-                    ? 'செலவுத் தொகையை திருத்தினால் மீதிப் பணம் தானாக புதுப்பிக்கப்படும்'
+                    ? 'மாற்றங்கள் இருப்பு ரொக்கத்தை தானாக புதுப்பிக்கும்'
                     : 'Changes will automatically update Available Cash'
                   : t('expenses.addExpenseSub') || 'Deducts directly from Available Cash'}
               </p>
@@ -161,6 +173,43 @@ export function AddExpenseModal({
               {errorMsg}
             </div>
           )}
+
+          {/* Category */}
+          <div>
+            <label
+              htmlFor="expense-category"
+              className="block text-sm font-medium text-secondary-700 mb-1.5"
+            >
+              {language === 'ta' ? 'வகை' : 'Category'} *
+            </label>
+            <select
+              id="expense-category"
+              {...register('category', { required: 'Please select a category' })}
+              className="w-full h-11 min-h-[44px] rounded-lg border border-border bg-surface px-3 text-sm text-secondary-900 focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20"
+            >
+              <optgroup label={language === 'ta' ? 'வணிகச் செலவுகள்' : 'Operating Expenses'}>
+                {OPERATING_EXPENSE_CATEGORIES.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label={language === 'ta' ? 'ரொக்க எடுப்பு' : 'Cash Withdrawals'}>
+                <option value={LENDER_REPAYMENT_CATEGORY}>
+                  {language === 'ta'
+                    ? 'கடன் வழங்குநர் மீள்செலுத்தல் (Lender Repayment)'
+                    : LENDER_REPAYMENT_CATEGORY}
+                </option>
+              </optgroup>
+            </select>
+            {isLenderRepayment && (
+              <p className="mt-1.5 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
+                {language === 'ta'
+                  ? 'இது வணிகச் செலவாக அல்லாமல் ரொக்க எடுப்பாக (Lender Repayment) இருப்பு ரொக்கத்திலிருந்து கழிக்கப்படும்.'
+                  : 'Recorded as a Lender Repayment cash withdrawal — reduces Available Cash separately from operating expenses.'}
+              </p>
+            )}
+          </div>
 
           {/* Amount */}
           <div>
@@ -186,7 +235,11 @@ export function AddExpenseModal({
               id="expense-note"
               type="text"
               label={`${t('expenses.note') || 'Expense Note / Reason'} *`}
-              placeholder="e.g. Tea & petrol, paper printing, office expense"
+              placeholder={
+                isLenderRepayment
+                  ? 'e.g. Repayment to lender'
+                  : 'e.g. Tea & petrol, paper printing, office expense'
+              }
               {...register('note', {
                 required: 'Please enter note or reason for expense',
                 maxLength: { value: 200, message: 'Max 200 characters' },
@@ -232,6 +285,8 @@ export function AddExpenseModal({
                 ? (t('common.saving') || 'Saving...')
                 : expenseToEdit
                 ? (language === 'ta' ? 'மாற்றங்களை சேமி' : 'Save Changes')
+                : isLenderRepayment
+                ? (language === 'ta' ? 'மீள்செலுத்தலை சேமி' : 'Record Repayment')
                 : (t('expenses.saveExpense') || 'Record Expense')}
             </Button>
           </div>

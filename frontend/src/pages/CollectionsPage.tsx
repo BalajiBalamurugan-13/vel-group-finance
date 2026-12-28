@@ -43,8 +43,9 @@ export function CollectionsPage() {
   const [selectedCollection, setSelectedCollection] = useState<Collection | null>(null);
   const [collectionModalMode, setCollectionModalMode] = useState<'view' | 'edit'>('view');
 
-  // Queries — fetch Active groups so query key matches RecordPaymentModal & RecordWholeWeekModal perfectly
-  const { data: groups = [] } = useGroups({ status: 'Active' });
+  // Fetch ALL groups for historical receipt filtering (Completed groups keep viewable/editable history).
+  // New payment modals (RecordPaymentModal, RecordWholeWeekModal) strictly filter to Active groups with payable balances.
+  const { data: groups = [] } = useGroups();
   const {
     data: collections = [],
     isLoading: isLoadingCollections,
@@ -95,14 +96,9 @@ export function CollectionsPage() {
 
       {/* ── Page Header ──────────────────────────────────────────────────────── */}
       <div className="mb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-secondary-900">
-            {t('collections.title')}
-          </h1>
-          <p className="text-xs text-secondary-500 mt-0.5">
-            {t('collections.subtitle')}
-          </p>
-        </div>
+        <h1 className="text-[22px] sm:text-[26px] font-semibold tracking-tight text-secondary-900">
+          {t('collections.title')}
+        </h1>
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
           <Button
             variant="ghost"
@@ -112,7 +108,7 @@ export function CollectionsPage() {
             aria-label={t('common.refresh')}
           >
             <RefreshCw
-              className={`h-4 w-4 ${isFetchingCollections ? 'animate-spin text-primary-500' : 'text-secondary-500'}`}
+              className={`h-4 w-4 ${isFetchingCollections ? 'animate-spin text-primary-600' : 'text-secondary-500'}`}
               aria-hidden="true"
             />
             <span className="ml-1.5 text-xs text-secondary-600 font-medium">
@@ -122,9 +118,9 @@ export function CollectionsPage() {
 
           <Button
             size="sm"
+            variant="primary"
             onClick={() => setIsRecordWholeWeekModalOpen(true)}
-            leftIcon={<Zap className="h-4 w-4 text-emerald-300" />}
-            className="bg-emerald-600 hover:bg-emerald-700 text-white font-semibold shadow-xs"
+            leftIcon={<Zap className="h-4 w-4" />}
             aria-label="Record Whole Week Collection"
           >
             {language === 'ta' ? 'முழு வார வசூல்' : 'Record Whole Week'}
@@ -132,8 +128,9 @@ export function CollectionsPage() {
 
           <Button
             size="sm"
+            variant="outline"
             onClick={() => setIsRecordModalOpen(true)}
-            leftIcon={<Plus className="h-4 w-4" />}
+            leftIcon={<Plus className="h-4 w-4 text-primary-700" />}
             aria-label={t('dashboard.recordPayment')}
           >
             {t('dashboard.recordPayment')}
@@ -171,17 +168,6 @@ export function CollectionsPage() {
           setCollectionModalMode('edit');
         }}
       />
-
-      {/* ── Mobile Floating Action Button (FAB) for Record Payment ────── */}
-      <button
-        type="button"
-        onClick={() => setIsRecordModalOpen(true)}
-        className="fixed md:hidden z-30 bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))] right-4 inline-flex items-center gap-2 rounded-full bg-primary-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xl hover:bg-primary-700 active:scale-95 transition-all"
-        aria-label="Record Weekly Collection Payment"
-      >
-        <Plus className="h-4 w-4" />
-        <span>{t('dashboard.recordPayment')}</span>
-      </button>
 
       {/* ── Record Payment Modal ────────────────────────────────────────────── */}
       <RecordPaymentModal

@@ -35,9 +35,17 @@ export interface DashboardSummary {
   available_cash: string;
   total_cash_in: string;
   total_cash_out: string;
+  /** Authoritative business date in Asia/Kolkata (YYYY-MM-DD) */
+  business_date?: string;
   /** SUM of today's paid collection amounts */
   todays_collection: string;
   todays_collection_count?: number;
+  /** SUM of today's operating expenses in Asia/Kolkata (excludes lender repayments) */
+  todays_operating_expenses?: string;
+  todays_operating_expenses_count?: number;
+  /** SUM of today's Lender Repayment withdrawals in Asia/Kolkata */
+  todays_lender_repayments?: string;
+  todays_lender_repayments_count?: number;
   /** Consolidated weekly activity metrics */
   weekly_expected?: string;
   weekly_collected?: string;
@@ -61,17 +69,70 @@ export interface DashboardSummary {
   total_investment?: string;
   /** Total collections sum */
   total_collection?: string;
-  /** Total business expenses deducted from available cash */
+  /** Total expenses and lender repayments sum deducted from available cash */
   total_expenses?: string;
-  /** Active cycle weekly cash ledger fields (Matches Vel Finance weekly cash flow) */
+  operating_expenses_total?: string;
+  lender_repayments_total?: string;
+  expenses_count?: number;
+  /** Opening cash checkpoint breakdown (authoritative when is_opening_cash_active is true) */
+  is_opening_cash_active?: boolean;
+  opening_cash_balance?: string | null;
+  opening_cash_date?: string | null;
+  excluded_loan_tx_count?: number;
+  excluded_loan_tx_amount?: string;
+  period_collections?: string;
+  period_collections_count?: number;
+  period_investments?: string;
+  period_investments_count?: number;
+  period_disbursements?: string;
+  period_loan_principal?: string;
+  period_note_cost?: string;
+  period_disbursement_count?: number;
+  period_operating_expenses?: string;
+  period_operating_expenses_count?: number;
+  period_lender_repayments?: string;
+  period_lender_repayments_count?: number;
+  period_expenses_total?: string;
+  /** Active cycle weekly cash ledger fields */
   weekly_opening_cash?: string;
   weekly_investment?: string;
   weekly_disbursement?: string;
   weekly_disbursement_count?: number;
-  /** Calibration offset applied during data migration */
+  /** Calibration offset applied during data migration (0.00 when checkpoint is active) */
   migration_offset?: string;
   /** Whether initial migration calibration has been performed */
   is_migration_completed?: boolean;
+}
+
+export interface DisbursementAuditItem {
+  id: string;
+  transaction_code?: string | null;
+  member_id: string;
+  member_code?: string | null;
+  member_name?: string | null;
+  group_id?: string | null;
+  group_code?: string | null;
+  group_name?: string | null;
+  disbursement_date: string; // ISO YYYY-MM-DD
+  /** Decimal strings from backend */
+  loan_amount: string;
+  note_cost: string;
+  cash_given: string;
+}
+
+export interface DisbursementAuditResponse {
+  is_opening_cash_active: boolean;
+  opening_cash_date?: string | null;
+  count: number;
+  total_loan_amount: string;
+  total_note_cost: string;
+  total_cash_given: string;
+  items: DisbursementAuditItem[];
+  excluded_count: number;
+  excluded_total_loan_amount: string;
+  excluded_total_note_cost: string;
+  excluded_total_cash_given: string;
+  excluded_items: DisbursementAuditItem[];
 }
 
 export interface MigrationStatusResponse {

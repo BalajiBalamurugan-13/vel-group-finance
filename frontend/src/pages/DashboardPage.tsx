@@ -1,40 +1,49 @@
 /**
- * VEL Finance — Executive Business Dashboard
- * ============================================
- * Fast, reliable overview of core financial operations:
- * - Available Cash (Double-entry cashbook: Collections + Owner Cash - Disbursements - Expenses)
- * - Click Available Cash to view complete Cash Flow Drawer (same as Vel Finance DL)
- * - Today's Collection & Payment Count
- * - Active Groups & Member Counts
- * - Business Expenses Tracking & Deduction
- * - Route Breakdown by Location
+ * VEL Finance — Executive Business Dashboard (Option A — Cobalt)
+ * ================================================================
+ * Focused digital-banking overview matching the approved Cobalt reference:
+ * - No large heading/description or redundant refresh button
+ * - Available Cash hero as the single focal point (opens CashDrawer)
+ * - Collections shortcut immediately beneath hero on mobile (top-right on desktop)
+ * - Compact Active Groups / Active Members strip (navigates to Groups / Members)
+ * - Today's Expenses (Asia/Kolkata, excludes lender repayments; never assumes ₹0 when stale)
+ *   + Record Expense action
+ * - Profit & Loan Risk shortcuts
+ * - No duplicate Today's Collection metric on Dashboard
  */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { PageContainer } from '@/components/common/PageContainer';
 import { useDocumentTitle } from '@/hooks';
 import { Button } from '@/components/ui/Button';
 import { Toast } from '@/components/ui/Toast';
 import { TOAST_DURATION_MS } from '@/constants/app';
-import { formatCurrency } from '@/utils/format';
+import { ROUTES } from '@/constants';
+import { formatCurrency, getIstToday, getMsUntilNextIstMidnight } from '@/utils/format';
 import {
   useDashboard,
+  DASHBOARD_QUERY_KEY,
   DashboardSkeleton,
-  StatCard,
-  GroupLocationList,
   CashDrawer,
 } from '@/features/dashboard';
-import { RecordPaymentModal } from '@/features/collections';
-import { ExpenseDrawer, AddExpenseModal } from '@/features/expenses';
+import {
+  ExpenseDrawer,
+  AddExpenseModal,
+  EXPENSES_SUMMARY_QUERY_KEY,
+} from '@/features/expenses';
 import { useLanguage } from '@/i18n';
 import {
   Wallet,
-  TrendingUp,
-  AlertCircle,
-  Layers,
-  MapPin,
-  Plus,
-  RefreshCw,
   Receipt,
+  Plus,
+  TrendingUp,
+  ShieldAlert,
+  ChevronRight,
+  ArrowRight,
+  AlertCircle,
+  RefreshCw,
+  Calendar,
 } from 'lucide-react';
 
 interface ToastState {
@@ -42,20 +51,69 @@ interface ToastState {
   description?: string;
 }
 
+function formatHeaderDate(isoDate: string, isTa: boolean): string {
+  const parts = isoDate.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return isoDate;
+  const [y, m, d] = parts;
+  return new Date(y, m - 1, d).toLocaleDateString(isTa ? 'ta-IN' : 'en-IN', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+  });
+}
+
+function getBusinessWeekNumber(isoDate: string): number | null {
+  const parts = isoDate.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return null;
+  const [y, m, d] = parts;
+  const startUtc = Date.UTC(2026, 7, 9); // BUSINESS_START_DATE: 2026-08-09 (Sunday)
+  const targetUtc = Date.UTC(y, m - 1, d);
+  const diffDays = Math.floor((targetUtc - startUtc) / 86_400_000);
+  if (diffDays < 0) return null;
+  return Math.floor(diffDays / 7) + 1;
+}
+
 export function DashboardPage() {
-  const { t } = useLanguage();
-  useDocumentTitle(`${t('dashboard.title')} | VEL Finance`);
+  const { t, language } = useLanguage();
+  const isTa = language === 'ta';
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  useDocumentTitle(`${t('nav.dashboard')} | VEL Finance`);
 
-  // Toast State
+  // Track Asia/Kolkata business date so overnight open tabs roll over at 00:00 IST with zero polling
+  const [istBusinessDate, setIstBusinessDate] = useState<string>(() => getIstToday());
+
+  useEffect(() => {
+    const syncIstDate = () => {
+      const currentIst = getIstToday();
+      setIstBusinessDate((prev) => {
+        if (prev !== currentIst) {
+          queryClient.invalidateQueries({ queryKey: DASHBOARD_QUERY_KEY });
+          queryClient.invalidateQueries({ queryKey: EXPENSES_SUMMARY_QUERY_KEY });
+          return currentIst;
+        }
+        return prev;
+      });
+    };
+
+    const timer = window.setTimeout(syncIstDate, getMsUntilNextIstMidnight());
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncIstDate();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [istBusinessDate, queryClient]);
+
   const [successToast, setSuccessToast] = useState<ToastState | null>(null);
-
-  // Modal & Drawer States
-  const [isRecordModalOpen, setIsRecordModalOpen] = useState(false);
   const [isCashDrawerOpen, setIsCashDrawerOpen] = useState(false);
   const [isExpenseDrawerOpen, setIsExpenseDrawerOpen] = useState(false);
   const [isAddExpenseModalOpen, setIsAddExpenseModalOpen] = useState(false);
 
-  // Single consolidated query — loads in milliseconds with zero redundant fetches
   const {
     data: dashboardData,
     isLoading: isLoadingDashboard,
@@ -65,23 +123,32 @@ export function DashboardPage() {
     isFetching: isFetchingDashboard,
   } = useDashboard();
 
-  // Operational KPI calculations from server-provided Decimal fields
-  const todayTotal = Number(dashboardData?.todays_collection ?? 0);
-  const todayCount = dashboardData?.todays_collection_count ?? 0;
-  const totalExpenses = Number(dashboardData?.total_expenses ?? 0);
+  // Never assume ₹0 across midnight IST: show refreshing or error/retry until fresh IST response arrives
+  const hasTodaysExpenseField = dashboardData?.todays_operating_expenses != null;
+  const isStaleExpenseDate = Boolean(
+    dashboardData &&
+      (!dashboardData.business_date ||
+        dashboardData.business_date !== istBusinessDate ||
+        !hasTodaysExpenseField),
+  );
+  const isExpenseRefreshFailed = isStaleExpenseDate && isDashboardError && !isFetchingDashboard;
+  const isExpenseRefreshing = isStaleExpenseDate && !isExpenseRefreshFailed;
+  const todaysOperatingExpenses = hasTodaysExpenseField
+    ? Number(dashboardData.todays_operating_expenses)
+    : 0;
 
-  // ── Error State ────────────────────────────────────────────────────────────
+  // Error State (when no cached data exists)
   if (isDashboardError && !dashboardData) {
     const message =
       (dashboardError as { message?: string })?.message ??
-      'Unable to load dashboard. Please try again.';
+      (isTa ? 'தரவை ஏற்ற முடியவில்லை. மீண்டும் முயற்சிக்கவும்.' : 'Unable to load dashboard. Please try again.');
     return (
       <PageContainer>
         <div className="flex flex-col items-center justify-center py-20 text-center gap-4">
-          <AlertCircle className="h-12 w-12 text-error-500" aria-hidden="true" />
+          <AlertCircle className="h-10 w-10 text-error-500" aria-hidden="true" />
           <div>
-            <p className="text-lg font-semibold text-secondary-900">
-              Could not load dashboard
+            <p className="text-base font-semibold text-secondary-900">
+              {isTa ? 'முகப்பை ஏற்ற முடியவில்லை' : 'Could not load dashboard'}
             </p>
             <p className="mt-1 text-sm text-secondary-500">{message}</p>
           </div>
@@ -94,21 +161,20 @@ export function DashboardPage() {
     );
   }
 
-  // ── Loading Skeleton ────────────────────────────────────────────────────────
+  // Loading Skeleton
   if (isLoadingDashboard && !dashboardData) {
     return (
       <PageContainer>
-        <div className="mb-4 flex items-center justify-between gap-3">
-          <h1 className="text-xl font-bold text-secondary-900">{t('dashboard.title')}</h1>
-        </div>
         <DashboardSkeleton />
       </PageContainer>
     );
   }
 
+  const businessWeek = getBusinessWeekNumber(istBusinessDate);
+  const dateLabel = formatHeaderDate(istBusinessDate, isTa);
+
   return (
-    <PageContainer>
-      {/* ── Success Toast ────────────────────────────────────────────────────── */}
+    <PageContainer className="max-w-[1160px] py-4 sm:py-6">
       {successToast && (
         <Toast
           message={successToast.message}
@@ -119,137 +185,220 @@ export function DashboardPage() {
         />
       )}
 
-      {/* ── Page Header ──────────────────────────────────────────────────────── */}
-      <div className="mb-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-secondary-900">{t('dashboard.title')}</h1>
-          <p className="text-xs text-secondary-500 mt-0.5">
-            {t('dashboard.subtitle')}
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2 self-start sm:self-auto flex-wrap">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => refetchDashboard()}
-            disabled={isFetchingDashboard}
-            aria-label="Refresh dashboard data"
-          >
-            <RefreshCw
-              className={`h-4 w-4 ${isFetchingDashboard ? 'animate-spin text-primary-500' : 'text-secondary-500'}`}
-              aria-hidden="true"
-            />
-            <span className="ml-1.5 text-secondary-600 text-xs sm:text-sm font-medium">
-              {t('common.refresh')}
-            </span>
-          </Button>
-
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => setIsAddExpenseModalOpen(true)}
-            leftIcon={<Receipt className="h-4 w-4 text-error-600" />}
-            aria-label="Record Business Expense"
-          >
-            {t('expenses.addExpense') || 'Record Expense'}
-          </Button>
-
-          <Button
-            size="sm"
-            onClick={() => setIsRecordModalOpen(true)}
-            leftIcon={<Plus className="h-4 w-4" />}
-            aria-label="Record Weekly Collection Payment"
-          >
-            {t('dashboard.recordPayment')}
-          </Button>
-        </div>
+      {/* Compact Date / Week Meta Row (no oversized heading or refresh button) */}
+      <div className="mb-3 sm:mb-4 flex items-center justify-between text-[12px] text-secondary-500">
+        <span className="inline-flex items-center gap-1.5 font-medium">
+          <Calendar className="h-3.5 w-3.5 text-secondary-400" aria-hidden="true" />
+          <strong className="font-semibold text-secondary-900">{dateLabel}</strong>
+          {businessWeek != null && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>{isTa ? `வாரம் ${businessWeek}` : `Week ${businessWeek}`}</span>
+            </>
+          )}
+        </span>
       </div>
 
-      <div className="space-y-6">
-        {/* ── Section 1: Core Operational Pulse (4 Stat Cards) ───────────────── */}
-        <section aria-label="Key operational metrics">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {/* 1. Available Cash (Clickable -> Opens CashDrawer) */}
-            <StatCard
+      {/* Cobalt Ledger Grid: Mobile vertical priority / Desktop 2-column balanced */}
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)] gap-3 sm:gap-4 items-stretch">
+        {/* 1. Available Cash Hero (Primary Focal Point) */}
+        <section
+          aria-label={t('dashboard.availableCash')}
+          className="cobalt-hero rounded-[20px] p-5 sm:p-6 flex flex-col justify-between min-h-[172px] sm:min-h-[212px] lg:row-span-2"
+        >
+          <div>
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#DCE7FF]">
+                {t('dashboard.availableCash')}
+              </span>
+              <span className="h-9 w-9 rounded-[10px] bg-white/10 border border-white/25 flex items-center justify-center text-[#ECF3FF] flex-shrink-0">
+                <Wallet className="h-[18px] w-[18px]" aria-hidden="true" />
+              </span>
+            </div>
+
+            <div
               id="stat-available-cash"
-              label={t('dashboard.availableCash')}
-              value={dashboardData?.available_cash ?? 0}
-              sublabel={t('dashboard.viewCashLedger') || 'Click to view cash ledger'}
-              icon={<Wallet className="h-5 w-5" aria-hidden="true" />}
-              variant="primary"
-              isCurrency
-              onClick={() => setIsCashDrawerOpen(true)}
-            />
+              className="mt-2.5 sm:mt-3 text-[36px] min-[360px]:text-[40px] sm:text-[48px] font-semibold leading-[1.1] tracking-[-0.03em] text-white font-mono truncate"
+            >
+              {formatCurrency(Number(dashboardData?.available_cash ?? 0))}
+            </div>
 
-            {/* 2. Today's Collection */}
-            <StatCard
-              id="stat-todays-collection"
-              label={t('dashboard.todaysCollection')}
-              value={todayTotal}
-              sublabel={`${todayCount} ${todayCount === 1 ? t('dashboard.paymentToday') : t('dashboard.paymentsToday')}`}
-              icon={<TrendingUp className="h-5 w-5" aria-hidden="true" />}
-              variant="success"
-              isCurrency
-            />
-
-            {/* 3. Active Groups & Members Overview */}
-            <StatCard
-              id="stat-active-overview"
-              label={t('dashboard.activeGroups')}
-              value={`${dashboardData?.active_groups ?? 0} ${t('dashboard.groups')}`}
-              sublabel={`${dashboardData?.active_members ?? 0} ${t('dashboard.activeMembers')} (${dashboardData?.total_members ?? 0} ${t('dashboard.totalMembers')})`}
-              icon={<Layers className="h-5 w-5" aria-hidden="true" />}
-              variant="info"
-            />
-
-            {/* 4. Business Expenses (Clickable -> Opens ExpenseDrawer) */}
-            <StatCard
-              id="stat-expenses"
-              label={t('dashboard.expenses') || 'Expenses'}
-              value={totalExpenses}
-              sublabel={t('dashboard.viewExpenses') || 'Click to view & add expenses'}
-              icon={<Receipt className="h-5 w-5" aria-hidden="true" />}
-              variant="danger"
-              isCurrency
-              onClick={() => setIsExpenseDrawerOpen(true)}
-            />
+            <p className="mt-2 inline-flex items-center gap-1.5 text-[12px] font-medium text-[#DCE7FF]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#ECF3FF]" aria-hidden="true" />
+              <span>{isTa ? 'கையிருப்பு ரொக்கம்' : 'Cash in hand'}</span>
+            </p>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setIsCashDrawerOpen(true)}
+            className="mt-4 pt-3 border-t border-white/25 w-full flex items-center justify-between text-[13px] font-semibold text-[#ECF3FF] hover:text-white transition-colors min-h-[40px]"
+          >
+            <span>{isTa ? 'கையிருப்பு விவரம்' : 'Cash breakdown'}</span>
+            <ArrowRight className="h-4 w-4" aria-hidden="true" />
+          </button>
         </section>
 
-        {/* ── Section 2: Active Groups by Location ───────────────────────────── */}
-        {dashboardData?.groups_by_location && dashboardData.groups_by_location.length > 0 && (
-          <section aria-label="Active groups by location">
-            <div className="bg-surface border border-border rounded-xl shadow-sm overflow-hidden">
-              <div className="px-4 py-3 border-b border-border flex items-center justify-between bg-surface">
-                <div className="flex items-center gap-2">
-                  <MapPin className="h-4 w-4 text-primary-500" aria-hidden="true" />
-                  <h2 className="text-sm font-semibold text-secondary-900">
-                    {t('dashboard.locationsTitle')}
-                  </h2>
-                </div>
-                <span className="text-xs text-secondary-500 font-medium">
-                  {dashboardData.groups_by_location.length} {t('dashboard.locations')}
+        {/* 2. Collections Primary Shortcut (immediately under hero on mobile) */}
+        <button
+          type="button"
+          onClick={() => navigate(ROUTES.COLLECTIONS)}
+          className="w-full flex items-center gap-3 rounded-[14px] bg-primary-600 hover:bg-primary-700 active:bg-primary-800 text-white px-4 py-3.5 sm:px-5 sm:py-4 min-h-[60px] sm:min-h-[72px] shadow-[var(--shadow-sm)] transition-colors text-left"
+        >
+          <span className="h-10 w-10 rounded-[10px] bg-white/15 border border-white/20 flex items-center justify-center flex-shrink-0">
+            <Receipt className="h-5 w-5" aria-hidden="true" />
+          </span>
+          <span className="text-[16px] sm:text-[17px] font-semibold tracking-tight flex-1 min-w-0 truncate">
+            {t('nav.collections')}
+          </span>
+          <ChevronRight className="h-5 w-5 flex-shrink-0 opacity-90" aria-hidden="true" />
+        </button>
+
+        {/* 3. Today's Expenses + Record Expense Panel (on desktop sits under Collections; mobile below Stats) */}
+        <section
+          id="stat-expenses"
+          aria-label={t('dashboard.todaysExpenses')}
+          className="order-4 lg:order-none bg-surface border border-border rounded-[15px] px-4 shadow-[var(--shadow-xs)] flex flex-col justify-center"
+        >
+          <button
+            type="button"
+            onClick={
+              isExpenseRefreshFailed
+                ? () => refetchDashboard()
+                : isExpenseRefreshing
+                ? undefined
+                : () => setIsExpenseDrawerOpen(true)
+            }
+            disabled={isExpenseRefreshing}
+            className="flex items-center gap-3 py-3 border-b border-border min-h-[60px] text-left hover:bg-secondary-50/50 -mx-4 px-4 w-[calc(100%+2rem)] rounded-t-[15px] transition-colors disabled:opacity-80"
+          >
+            <span
+              className={`h-9 w-9 rounded-[9px] border flex items-center justify-center flex-shrink-0 ${
+                isExpenseRefreshFailed
+                  ? 'bg-warning-50 border-warning-100 text-warning-700'
+                  : 'bg-primary-50 border-border text-primary-700'
+              }`}
+            >
+              {isExpenseRefreshFailed ? (
+                <AlertCircle className="h-[18px] w-[18px]" aria-hidden="true" />
+              ) : isExpenseRefreshing ? (
+                <RefreshCw className="h-[18px] w-[18px] animate-spin" aria-hidden="true" />
+              ) : (
+                <Receipt className="h-[18px] w-[18px]" aria-hidden="true" />
+              )}
+            </span>
+            <div className="min-w-0 flex-1">
+              <span className="text-[13px] sm:text-[13.5px] font-semibold text-secondary-900 block leading-tight">
+                {t('dashboard.todaysExpenses') || "Today's Expenses"}
+              </span>
+              {isStaleExpenseDate && (
+                <span
+                  className={`text-[11px] block truncate ${
+                    isExpenseRefreshFailed ? 'text-warning-700 font-medium' : 'text-secondary-500'
+                  }`}
+                >
+                  {isExpenseRefreshFailed
+                    ? (t('dashboard.expensesRefreshFailed') || 'Refresh failed • Click to retry')
+                    : (t('dashboard.expensesRefreshing') || "Refreshing today's expenses…")}
                 </span>
-              </div>
-              <GroupLocationList locations={dashboardData.groups_by_location} />
+              )}
             </div>
-          </section>
-        )}
+            <span className="text-[16px] sm:text-[17px] font-semibold font-mono text-secondary-900 flex-shrink-0">
+              {isStaleExpenseDate ? '—' : formatCurrency(todaysOperatingExpenses)}
+            </span>
+            <ChevronRight className="h-4 w-4 text-primary-700 flex-shrink-0" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsAddExpenseModalOpen(true)}
+            className="flex items-center gap-3 py-3 min-h-[58px] text-left hover:bg-secondary-50/50 -mx-4 px-4 w-[calc(100%+2rem)] rounded-b-[15px] transition-colors"
+          >
+            <span className="h-9 w-9 rounded-[9px] bg-primary-50 border border-border flex items-center justify-center text-primary-700 flex-shrink-0">
+              <Plus className="h-[18px] w-[18px]" aria-hidden="true" />
+            </span>
+            <span className="text-[13.5px] font-semibold text-secondary-900 flex-1 truncate">
+              {t('expenses.addExpense') || 'Record expense'}
+            </span>
+            <ChevronRight className="h-4 w-4 text-primary-700 flex-shrink-0" aria-hidden="true" />
+          </button>
+        </section>
+
+        {/* 4. Compact Active Groups & Active Members Strip */}
+        <section
+          id="stat-active-overview"
+          aria-label="Active portfolio counts"
+          className="order-3 lg:order-none bg-surface border border-border rounded-[15px] px-4 grid grid-cols-2 shadow-[var(--shadow-xs)]"
+        >
+          <button
+            type="button"
+            onClick={() => navigate(ROUTES.GROUPS)}
+            className="flex items-center justify-between gap-2 py-4 pr-3 text-left min-h-[86px] hover:opacity-80 transition-opacity"
+          >
+            <div className="min-w-0">
+              <span className="text-[11px] sm:text-[11.5px] font-medium text-secondary-500 block leading-tight">
+                {t('dashboard.activeGroups')}
+              </span>
+              <span className="mt-1.5 text-[26px] sm:text-[32px] font-semibold leading-none text-secondary-900 font-mono block">
+                {dashboardData?.active_groups ?? 0}
+              </span>
+            </div>
+            <ChevronRight className="h-4 w-4 text-primary-700 flex-shrink-0" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate(ROUTES.MEMBERS)}
+            className="flex items-center justify-between gap-2 py-4 pl-3 sm:pl-4 border-l border-border text-left min-h-[86px] hover:opacity-80 transition-opacity"
+          >
+            <div className="min-w-0">
+              <span className="text-[11px] sm:text-[11.5px] font-medium text-secondary-500 block leading-tight">
+                {isTa ? 'செயலில் உறுப்பினர்கள்' : 'Active members'}
+              </span>
+              <span className="mt-1.5 text-[26px] sm:text-[32px] font-semibold leading-none text-secondary-900 font-mono block">
+                {dashboardData?.active_members ?? 0}
+              </span>
+            </div>
+            <ChevronRight className="h-4 w-4 text-primary-700 flex-shrink-0" aria-hidden="true" />
+          </button>
+        </section>
+
+        {/* 5. Essential Insights Shortcuts: Profit & Loan Risk */}
+        <section
+          aria-label="Business insights"
+          className="order-5 lg:order-none bg-surface border border-border rounded-[15px] px-3 sm:px-4 grid grid-cols-2 lg:grid-cols-1 shadow-[var(--shadow-xs)]"
+        >
+          <button
+            type="button"
+            onClick={() => navigate(ROUTES.PROFIT)}
+            className="flex items-center gap-2 sm:gap-3 py-3 pr-2 lg:pr-0 lg:border-b lg:border-border min-h-[54px] text-left hover:opacity-80 transition-opacity min-w-0"
+          >
+            <span className="h-8 w-8 rounded-[8px] bg-primary-50 border border-border flex items-center justify-center text-primary-700 flex-shrink-0">
+              <TrendingUp className="h-4 w-4" aria-hidden="true" />
+            </span>
+            <span className="text-[12px] sm:text-[13.5px] font-semibold text-secondary-900 flex-1 leading-tight">
+              {t('nav.profit')}
+            </span>
+            <ChevronRight className="h-4 w-4 text-primary-700 flex-shrink-0" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => navigate(ROUTES.LOAN_RISK)}
+            className="flex items-center gap-2 sm:gap-3 py-3 pl-2.5 lg:pl-0 border-l border-border lg:border-l-0 min-h-[54px] text-left hover:opacity-80 transition-opacity min-w-0"
+          >
+            <span className="h-8 w-8 rounded-[8px] bg-primary-50 border border-border flex items-center justify-center text-primary-700 flex-shrink-0">
+              <ShieldAlert className="h-4 w-4" aria-hidden="true" />
+            </span>
+            <span className="text-[12px] sm:text-[13.5px] font-semibold text-secondary-900 flex-1 leading-tight">
+              {t('nav.loanRisk')}
+            </span>
+            <ChevronRight className="h-4 w-4 text-primary-700 flex-shrink-0" aria-hidden="true" />
+          </button>
+        </section>
       </div>
 
-      {/* ── Mobile Floating Action Button (FAB) for Record Payment ───────────── */}
-      <button
-        type="button"
-        onClick={() => setIsRecordModalOpen(true)}
-        className="fixed md:hidden z-30 bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))] right-4 inline-flex items-center gap-2 rounded-full bg-primary-600 px-4 py-2.5 text-sm font-semibold text-white shadow-xl hover:bg-primary-700 active:scale-95 transition-all"
-        aria-label={t('dashboard.recordPayment')}
-      >
-        <Plus className="h-4 w-4" />
-        <span>{t('dashboard.recordPayment')}</span>
-      </button>
-
-      {/* ── Available Cash Slide-over Ledger (DL CashDrawer) ────────────────── */}
+      {/* Available Cash Slide-over Ledger */}
       <CashDrawer
         open={isCashDrawerOpen}
         onClose={() => setIsCashDrawerOpen(false)}
@@ -263,7 +412,7 @@ export function DashboardPage() {
         }}
       />
 
-      {/* ── Business Expenses Drawer ────────────────────────────────────────── */}
+      {/* Business Expenses Drawer */}
       <ExpenseDrawer
         open={isExpenseDrawerOpen}
         onClose={() => setIsExpenseDrawerOpen(false)}
@@ -276,7 +425,7 @@ export function DashboardPage() {
         }}
       />
 
-      {/* ── Add Expense Modal ──────────────────────────────────────────────── */}
+      {/* Add Expense Modal */}
       {isAddExpenseModalOpen && (
         <AddExpenseModal
           isOpen={isAddExpenseModalOpen}
@@ -290,19 +439,6 @@ export function DashboardPage() {
           }}
         />
       )}
-
-      {/* ── Record Payment Modal ────────────────────────────────────────────── */}
-      <RecordPaymentModal
-        isOpen={isRecordModalOpen}
-        onClose={() => setIsRecordModalOpen(false)}
-        onSuccess={({ week, memberName, amount }) => {
-          setSuccessToast({
-            message: t('dashboard.paymentRecordedToast') || 'Payment Recorded',
-            description: `Week ${week} • ${memberName} • ${formatCurrency(amount)}`,
-          });
-          refetchDashboard();
-        }}
-      />
     </PageContainer>
   );
 }

@@ -10,11 +10,15 @@ import { DASHBOARD_QUERY_KEY } from '@/features/dashboard';
 export const EXPENSES_QUERY_KEY = ['expenses'] as const;
 export const EXPENSES_SUMMARY_QUERY_KEY = ['expenses', 'summary'] as const;
 
-export function useExpenseSummary(date?: string) {
+export function useExpenseSummary(
+  date?: string,
+  options?: { enabled?: boolean },
+) {
   return useQuery({
     queryKey: [...EXPENSES_SUMMARY_QUERY_KEY, date],
     queryFn: () => expenseApi.getSummary(date),
     staleTime: 60 * 1000,
+    enabled: options?.enabled ?? true,
   });
 }
 

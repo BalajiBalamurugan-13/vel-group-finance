@@ -4,7 +4,10 @@ import type { GroupFiltersState } from '../types';
 
 export const GROUPS_QUERY_KEY = ['groups'];
 
-export function useGroups(filters?: GroupFiltersState) {
+export function useGroups(
+  filters?: GroupFiltersState,
+  options?: { enabled?: boolean },
+) {
   return useQuery({
     queryKey: [
       ...GROUPS_QUERY_KEY,
@@ -20,6 +23,7 @@ export function useGroups(filters?: GroupFiltersState) {
       }),
     placeholderData: keepPreviousData,
     staleTime: 60_000, // 60 seconds — groups are cached across page switches
+    enabled: options?.enabled ?? true,
   });
 }
 
@@ -40,11 +44,12 @@ export function useSuggestGroupName(location: string, enabled = true) {
   });
 }
 
-export function useLocations() {
+export function useLocations(enabled = true) {
   return useQuery({
     queryKey: ['group-locations'],
     queryFn: () => groupApi.getLocations(),
     staleTime: 60_000,
+    enabled,
   });
 }
 
@@ -57,6 +62,9 @@ export function useCreateGroup() {
       queryClient.invalidateQueries({ queryKey: GROUPS_QUERY_KEY });
       queryClient.invalidateQueries({ queryKey: ['group-locations'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['record-week-preview'] });
+      queryClient.invalidateQueries({ queryKey: ['loan-risk'] });
+      queryClient.invalidateQueries({ queryKey: ['profit'] });
     },
   });
 }
@@ -72,6 +80,9 @@ export function useUpdateGroup() {
         queryKey: [...GROUPS_QUERY_KEY, variables.id],
       });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['record-week-preview'] });
+      queryClient.invalidateQueries({ queryKey: ['loan-risk'] });
+      queryClient.invalidateQueries({ queryKey: ['profit'] });
     },
   });
 }
@@ -87,6 +98,9 @@ export function useUpdateGroupStatus() {
         queryKey: [...GROUPS_QUERY_KEY, variables.id],
       });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['record-week-preview'] });
+      queryClient.invalidateQueries({ queryKey: ['loan-risk'] });
+      queryClient.invalidateQueries({ queryKey: ['profit'] });
     },
   });
 }

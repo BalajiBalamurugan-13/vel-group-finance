@@ -3,11 +3,12 @@ import { schemeApi } from '../api/schemeApi';
 
 export const SCHEMES_QUERY_KEY = ['schemes'];
 
-export function useSchemes() {
+export function useSchemes(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: SCHEMES_QUERY_KEY,
     queryFn: schemeApi.getSchemes,
     staleTime: 5 * 60_000, // 5 minutes — schemes are rarely modified
+    enabled: options?.enabled ?? true,
   });
 }
 

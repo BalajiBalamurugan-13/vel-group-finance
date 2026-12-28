@@ -93,21 +93,141 @@ class DashboardResponse(BaseModel):
     total_expenses: Decimal = Field(
         default=Decimal("0.00"),
         decimal_places=2,
-        description="SUM of all operational expenses deducted from available cash",
+        description="SUM of all expenses and lender repayments (all-time)",
+    )
+    operating_expenses_total: Decimal = Field(
+        default=Decimal("0.00"),
+        decimal_places=2,
+        description="SUM of all operating expenses excluding lender repayments (all-time)",
+    )
+    lender_repayments_total: Decimal = Field(
+        default=Decimal("0.00"),
+        decimal_places=2,
+        description="SUM of all lender repayment withdrawals (all-time)",
+    )
+    expenses_count: int = Field(
+        default=0,
+        description="Exact count of all expense and lender repayment records (uncapped)",
     )
     is_migration_completed: bool = Field(
         default=False,
         description="Whether initial customer/group migration has been completed",
     )
 
-    # ── Today's Activity ──────────────────────────────────────────────────────
+    # ── Opening Cash Checkpoint Breakdown (Authoritative when active) ─────────
+    is_opening_cash_active: bool = Field(
+        default=False,
+        description="True when a dated opening cash checkpoint is active in settings",
+    )
+    opening_cash_balance: Optional[Decimal] = Field(
+        default=None,
+        decimal_places=2,
+        description="Confirmed opening cash balance at opening_cash_date checkpoint",
+    )
+    opening_cash_date: Optional[str] = Field(
+        default=None,
+        description="ISO date (YYYY-MM-DD) when opening cash checkpoint begins",
+    )
+    excluded_loan_tx_count: int = Field(
+        default=0,
+        description="Count of checkpoint-excluded loan_transactions matched in DB",
+    )
+    excluded_loan_tx_amount: Decimal = Field(
+        default=Decimal("0.00"),
+        decimal_places=2,
+        description="Total cash_given of checkpoint-excluded loan_transactions matched in DB",
+    )
+    period_collections: Decimal = Field(
+        default=Decimal("0.00"),
+        decimal_places=2,
+        description="SUM of Paid collections on or after opening_cash_date (or all-time if inactive)",
+    )
+    period_collections_count: int = Field(
+        default=0,
+        description="Count of Paid collections included in period_collections",
+    )
+    period_investments: Decimal = Field(
+        default=Decimal("0.00"),
+        decimal_places=2,
+        description="SUM of investments on or after opening_cash_date (or all-time if inactive)",
+    )
+    period_investments_count: int = Field(
+        default=0,
+        description="Count of investments included in period_investments",
+    )
+    period_disbursements: Decimal = Field(
+        default=Decimal("0.00"),
+        decimal_places=2,
+        description="SUM of loan_transactions.cash_given on or after opening_cash_date (excluding checkpoint IDs)",
+    )
+    period_loan_principal: Decimal = Field(
+        default=Decimal("0.00"),
+        decimal_places=2,
+        description="SUM of loan_transactions.loan_amount for loans in period_disbursements",
+    )
+    period_note_cost: Decimal = Field(
+        default=Decimal("0.00"),
+        decimal_places=2,
+        description="SUM of loan_transactions.note_cost for loans in period_disbursements",
+    )
+    period_disbursement_count: int = Field(
+        default=0,
+        description="Count of loan disbursements included in period_disbursements",
+    )
+    period_operating_expenses: Decimal = Field(
+        default=Decimal("0.00"),
+        decimal_places=2,
+        description="SUM of operating expenses (non-lender repayments) on or after opening_cash_date",
+    )
+    period_operating_expenses_count: int = Field(
+        default=0,
+        description="Count of operating expenses included in period_operating_expenses",
+    )
+    period_lender_repayments: Decimal = Field(
+        default=Decimal("0.00"),
+        decimal_places=2,
+        description="SUM of Lender Repayment withdrawals on or after opening_cash_date",
+    )
+    period_lender_repayments_count: int = Field(
+        default=0,
+        description="Count of Lender Repayment withdrawals included in period_lender_repayments",
+    )
+    period_expenses_total: Decimal = Field(
+        default=Decimal("0.00"),
+        decimal_places=2,
+        description="SUM of period_operating_expenses + period_lender_repayments",
+    )
+
+    # ── Today's Activity (Asia/Kolkata business date) ─────────────────────────
+    business_date: str = Field(
+        default="",
+        description="Authoritative business date in Asia/Kolkata (YYYY-MM-DD) used for today metrics",
+    )
     todays_collection: Decimal = Field(
         decimal_places=2,
-        description="SUM(amount_paid WHERE payment_date=today AND status=Paid)",
+        description="SUM(amount_paid WHERE payment_date=today_ist AND status=Paid)",
     )
     todays_collection_count: int = Field(
         default=0,
-        description="COUNT(collections WHERE payment_date=today AND status=Paid)",
+        description="COUNT(collections WHERE payment_date=today_ist AND status=Paid)",
+    )
+    todays_operating_expenses: Decimal = Field(
+        default=Decimal("0.00"),
+        decimal_places=2,
+        description="SUM of operating expenses (excluding lender repayments) dated today in Asia/Kolkata",
+    )
+    todays_operating_expenses_count: int = Field(
+        default=0,
+        description="COUNT of operating expenses (excluding lender repayments) dated today in Asia/Kolkata",
+    )
+    todays_lender_repayments: Decimal = Field(
+        default=Decimal("0.00"),
+        decimal_places=2,
+        description="SUM of Lender Repayment withdrawals dated today in Asia/Kolkata",
+    )
+    todays_lender_repayments_count: int = Field(
+        default=0,
+        description="COUNT of Lender Repayment withdrawals dated today in Asia/Kolkata",
     )
 
     # ── Weekly Activity (Consolidated) ────────────────────────────────────────
@@ -185,6 +305,53 @@ class DashboardResponse(BaseModel):
         default_factory=list,
         description="Latest 10 paid collection records for quick visibility",
     )
+
+    model_config = {}
+
+
+class DisbursementAuditItem(BaseModel):
+    """
+    Minimal authorized audit record for one loan disbursement transaction.
+    Excludes PII not needed for cash audit (no phone, address, ID proof, photo).
+    """
+
+    id: str
+    transaction_code: Optional[str] = None
+    member_id: str
+    member_code: Optional[str] = None
+    member_name: Optional[str] = None
+    group_id: Optional[str] = None
+    group_code: Optional[str] = None
+    group_name: Optional[str] = None
+    disbursement_date: date
+    loan_amount: Decimal = Field(decimal_places=2)
+    note_cost: Decimal = Field(decimal_places=2)
+    cash_given: Decimal = Field(decimal_places=2)
+
+    model_config = {}
+
+
+class DisbursementAuditResponse(BaseModel):
+    """
+    Reconciled list of loan disbursements matching the CashDrawer
+    'New Loans Disbursed' deduction exactly.
+    When is_opening_cash_active is True, `items` contains ONLY post-checkpoint
+    loans NOT in opening_cash_excluded_loan_tx_ids; those excluded pre-counted
+    loans are returned separately under `excluded_items` (NOT deducted).
+    """
+
+    is_opening_cash_active: bool = False
+    opening_cash_date: Optional[str] = None
+    count: int = 0
+    total_loan_amount: Decimal = Field(default=Decimal("0.00"), decimal_places=2)
+    total_note_cost: Decimal = Field(default=Decimal("0.00"), decimal_places=2)
+    total_cash_given: Decimal = Field(default=Decimal("0.00"), decimal_places=2)
+    items: list[DisbursementAuditItem] = Field(default_factory=list)
+    excluded_count: int = 0
+    excluded_total_loan_amount: Decimal = Field(default=Decimal("0.00"), decimal_places=2)
+    excluded_total_note_cost: Decimal = Field(default=Decimal("0.00"), decimal_places=2)
+    excluded_total_cash_given: Decimal = Field(default=Decimal("0.00"), decimal_places=2)
+    excluded_items: list[DisbursementAuditItem] = Field(default_factory=list)
 
     model_config = {}
 

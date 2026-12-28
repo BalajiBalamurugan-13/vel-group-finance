@@ -84,17 +84,23 @@ export function RecordPaymentModal({
     }
   }, [initialMember]);
 
-  // Fetch active groups for group selection
-  const { data: groups = [], isLoading: isLoadingGroups } = useGroups({
-    status: 'Active',
-  });
+  // Fetch active groups for group selection (only when modal is open); exclude Completed/Draft/Closed and groups with 0 active members
+  const { data: rawGroups = [], isLoading: isLoadingGroups } = useGroups(
+    { status: 'Active' },
+    { enabled: isOpen },
+  );
+  const groups = useMemo(
+    () => rawGroups.filter((g) => g.status === 'Active' && (g.member_count ?? 0) > 0),
+    [rawGroups]
+  );
 
-  // Automatically select the first group if none selected
+  // Automatically select the first eligible group if none selected (or if stale selection dropped out)
   useEffect(() => {
-    if (!selectedGroupId && groups.length > 0) {
+    if (groups.length === 0) return;
+    if (!selectedGroupId || (!initialMemberId && !groups.some((g) => g.id === selectedGroupId))) {
       setSelectedGroupId(groups[0].id);
     }
-  }, [selectedGroupId, groups]);
+  }, [selectedGroupId, groups, initialMemberId]);
 
   // Selected group object & scheme details
   const selectedGroup = useMemo(
@@ -116,17 +122,26 @@ export function RecordPaymentModal({
   // Members are fetched automatically when selectedGroupId is set and modal is open.
   // React Query handles staleness via staleTime in useMembers — no manual refetch needed.
 
-  // Display members in creation order (M-0001, M-0002...)
+  // Only expose Active members with remaining contractual balance > 0 (never settled members;
+  // overdue Active members past total_weeks remain eligible).
+  const isPayableMember = (m: Member) =>
+    m.status === 'Active' &&
+    (m.outstanding_amount !== undefined && m.outstanding_amount !== null
+      ? Number(m.outstanding_amount) > 0
+      : (m.weeks_paid || 0) < groupTotalWeeks);
+
   const sortedMembers = useMemo(() => {
-    return [...groupMembers].sort((a, b) => {
-      const codeA = a.member_code || '';
-      const codeB = b.member_code || '';
-      if (codeA && codeB) {
-        return codeA.localeCompare(codeB, undefined, { numeric: true });
-      }
-      return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
-    });
-  }, [groupMembers]);
+    return [...groupMembers]
+      .filter(isPayableMember)
+      .sort((a, b) => {
+        const codeA = a.member_code || '';
+        const codeB = b.member_code || '';
+        if (codeA && codeB) {
+          return codeA.localeCompare(codeB, undefined, { numeric: true });
+        }
+        return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
+      });
+  }, [groupMembers, groupTotalWeeks]);
 
   // ── Batch Mode State ────────────────────────────────────────────────────────
   const [selectedMemberIds, setSelectedMemberIds] = useState<Set<string>>(new Set());
@@ -161,14 +176,20 @@ export function RecordPaymentModal({
 
       sortedMembers.forEach((m) => {
         const weeksPaid = m.weeks_paid || 0;
-        const isCompleted = weeksPaid >= groupTotalWeeks;
+        const hasRemainingBalance =
+          m.outstanding_amount !== undefined && m.outstanding_amount !== null
+            ? Number(m.outstanding_amount) > 0
+            : weeksPaid < groupTotalWeeks;
+        const isCompleted = !hasRemainingBalance || m.status === 'Completed';
         if (!isCompleted) {
           initialSelected.add(m.id);
         }
 
-        const defaultAmount = Number(m.weekly_installment || groupDefaultWeekly || 760);
+        const defaultAmount = Number(
+          m.next_installment_amount ?? m.weekly_installment ?? groupDefaultWeekly ?? 760
+        );
         initialAmounts[m.id] = defaultAmount;
-        initialWeeks[m.id] = weeksPaid + 1;
+        initialWeeks[m.id] = m.next_week_number ?? weeksPaid + 1;
       });
 
       setSelectedMemberIds(initialSelected);
@@ -184,7 +205,7 @@ export function RecordPaymentModal({
   // Batch Selection Toggles
   const isAllSelected = useMemo(() => {
     if (sortedMembers.length === 0) return false;
-    const payableMembers = sortedMembers.filter((m) => (m.weeks_paid || 0) < groupTotalWeeks);
+    const payableMembers = sortedMembers.filter(isPayableMember);
     if (payableMembers.length === 0) return false;
     return payableMembers.every((m) => selectedMemberIds.has(m.id));
   }, [sortedMembers, selectedMemberIds, groupTotalWeeks]);
@@ -193,7 +214,7 @@ export function RecordPaymentModal({
     if (isAllSelected) {
       setSelectedMemberIds(new Set());
     } else {
-      const payableMembers = sortedMembers.filter((m) => (m.weeks_paid || 0) < groupTotalWeeks);
+      const payableMembers = sortedMembers.filter(isPayableMember);
       setSelectedMemberIds(new Set(payableMembers.map((m) => m.id)));
     }
   };
@@ -248,10 +269,10 @@ export function RecordPaymentModal({
     }, 0);
   }, [checkedMembers, memberAmounts]);
 
-  // Members who are payable (< groupTotalWeeks) but currently UNCHECKED
+  // Members who are payable (remaining balance > 0) but currently UNCHECKED
   const uncheckedPayableMembers = useMemo(() => {
     return sortedMembers.filter(
-      (m) => (m.weeks_paid || 0) < groupTotalWeeks && !selectedMemberIds.has(m.id)
+      (m) => isPayableMember(m) && !selectedMemberIds.has(m.id)
     );
   }, [sortedMembers, selectedMemberIds, groupTotalWeeks]);
 
@@ -295,12 +316,17 @@ export function RecordPaymentModal({
   const singlePaidWeeksCount = memberCollections.filter(
     (c) => c.member_id === singleMemberId && c.payment_status === 'Paid'
   ).length;
-  const singleNextPayableWeek = singlePaidWeeksCount + 1;
+  const singleNextPayableWeek = selectedSingleMember?.next_week_number ?? singlePaidWeeksCount + 1;
 
   useEffect(() => {
     if (selectedSingleMember) {
-      const weeklyInst = Number(selectedSingleMember.weekly_installment || groupDefaultWeekly || 760);
-      setSingleValue('amount_paid', weeklyInst);
+      const defaultAmt = Number(
+        selectedSingleMember.next_installment_amount ??
+          selectedSingleMember.weekly_installment ??
+          groupDefaultWeekly ??
+          760
+      );
+      setSingleValue('amount_paid', defaultAmt);
       setSingleValue('week_number', singleNextPayableWeek);
     }
   }, [selectedSingleMember, singleNextPayableWeek, groupDefaultWeekly, setSingleValue]);
@@ -738,9 +764,9 @@ export function RecordPaymentModal({
                   sortedMembers.map((member: Member) => {
                     const isChecked = selectedMemberIds.has(member.id);
                     const weeksPaid = member.weeks_paid || 0;
-                    const isCompleted = weeksPaid >= groupTotalWeeks;
-                    const nextWeek = memberWeeks[member.id] || weeksPaid + 1;
-                    const currentAmt = memberAmounts[member.id] ?? (member.weekly_installment || groupDefaultWeekly || 760);
+                    const isCompleted = !isPayableMember(member);
+                    const nextWeek = memberWeeks[member.id] || member.next_week_number || weeksPaid + 1;
+                    const currentAmt = memberAmounts[member.id] ?? (member.next_installment_amount ?? member.weekly_installment ?? groupDefaultWeekly ?? 760);
 
                     return (
                       <div
@@ -817,7 +843,7 @@ export function RecordPaymentModal({
                             <input
                               type="number"
                               min={1}
-                              max={groupTotalWeeks}
+                              max={Math.max(groupTotalWeeks, member.scheduled_total_weeks || 0, nextWeek)}
                               value={nextWeek}
                               disabled={!isChecked || isCompleted}
                               onChange={(e) =>

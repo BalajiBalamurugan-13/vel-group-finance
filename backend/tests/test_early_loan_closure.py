@@ -489,12 +489,13 @@ def test_record_collection_rejects_completed_member(service, mock_db):
 
 def test_installment_progress_consistency_16_receipts_reflects_18_weeks_settled(mock_db):
     """
-    Financial Integrity Requirement 1:
+    Fixed-Contract Repayment (Requirement 6):
     A member has 15 regular weekly receipts (15 * ₹760 = ₹11,400) + 1 early closure settlement receipt (₹2,280).
     Total receipts count = 16. Total amount paid = ₹13,680 (100% of 18 * ₹760).
     Verify that:
-    1. MemberService.get_members() reports weeks_paid == 18, outstanding_amount == 0.0.
-    2. MemberService.get_member_by_id() reports weeks_paid == 18, outstanding_amount == 0.0.
+    1. MemberService.get_members() reports weeks_paid == 16 (actual receipt count, never total_paid // installment),
+       outstanding_amount == 0.0, and remaining_installments == 0.
+    2. MemberService.get_member_by_id() reports identical values.
     Calculations MUST derive directly from financial totals, not solely relying on member.status.
     """
     member_id = uuid4()
@@ -534,35 +535,46 @@ def test_installment_progress_consistency_16_receipts_reflects_18_weeks_settled(
 
     members_table = MagicMock()
     collections_table = MagicMock()
+    loan_cycles_table = MagicMock()
 
     def router(name):
         if name == "members":
             return members_table
         if name == "collections":
             return collections_table
+        if name == "loan_cycles":
+            return loan_cycles_table
+        if name == "settings":
+            t = MagicMock()
+            t.select.return_value.order.return_value.range.return_value.execute.return_value.data = []
+            return t
         return MagicMock()
 
     mock_db.table.side_effect = router
+    loan_cycles_table.select.return_value.order.return_value.range.return_value.execute.return_value.data = []
 
     mem_service = MemberService(mock_db)
 
     # Test get_members()
-    members_table.select.return_value.order.return_value.execute.return_value.data = [dict(member_data)]
-    collections_table.select.return_value.in_.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = collections_data
+    members_table.select.return_value.order.return_value.range.return_value.execute.return_value.data = [dict(member_data)]
+    collections_table.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = collections_data
 
     members_res = mem_service.get_members()
     assert len(members_res) == 1
     m = members_res[0]
-    assert m["weeks_paid"] == 18, f"Expected 18 weeks paid, got {m['weeks_paid']}"
+    assert m["weeks_paid"] == 16, f"Expected 16 actual payment records, got {m['weeks_paid']}"
+    assert m["remaining_installments"] == 0
     assert m["total_paid_amount"] == 13680.0
     assert m["outstanding_amount"] == 0.0
 
     # Test get_member_by_id()
     members_table.select.return_value.eq.return_value.execute.return_value.data = [dict(member_data)]
-    collections_table.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = collections_data
+    loan_cycles_table.select.return_value.eq.return_value.order.return_value.limit.return_value.execute.return_value.data = []
+    collections_table.select.return_value.eq.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = collections_data
 
     single_m = mem_service.get_member_by_id(member_id)
-    assert single_m["weeks_paid"] == 18, f"Expected 18 weeks paid, got {single_m['weeks_paid']}"
+    assert single_m["weeks_paid"] == 16, f"Expected 16 actual payment records, got {single_m['weeks_paid']}"
+    assert single_m["remaining_installments"] == 0
     assert single_m["total_paid_amount"] == 13680.0
     assert single_m["outstanding_amount"] == 0.0
 
@@ -782,36 +794,45 @@ def test_partial_installment_not_counted_as_fully_paid_preserves_overdue(mock_db
 
     members_table = MagicMock()
     collections_table = MagicMock()
+    loan_cycles_table = MagicMock()
 
     def router(name):
         if name == "members":
             return members_table
         if name == "collections":
             return collections_table
+        if name == "loan_cycles":
+            return loan_cycles_table
+        if name == "settings":
+            t = MagicMock()
+            t.select.return_value.order.return_value.range.return_value.execute.return_value.data = []
+            return t
         return MagicMock()
 
     mock_db.table.side_effect = router
+    loan_cycles_table.select.return_value.order.return_value.range.return_value.execute.return_value.data = []
 
     mem_service = MemberService(mock_db)
 
     # get_members() check
-    members_table.select.return_value.order.return_value.execute.return_value.data = [dict(member_data)]
-    collections_table.select.return_value.in_.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = collections_data
+    members_table.select.return_value.order.return_value.range.return_value.execute.return_value.data = [dict(member_data)]
+    collections_table.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = collections_data
 
     members_res = mem_service.get_members()
     assert len(members_res) == 1
     m = members_res[0]
-    # MUST be 14 weeks paid (NOT 15!)
-    assert m["weeks_paid"] == 14, f"Partial payment incorrectly counted as paid week: got {m['weeks_paid']}, expected 14"
+    # Actual payment record count is 15 (14 full + 1 partial); never derived by floor(total_paid / installment).
+    assert m["weeks_paid"] == 15, f"Expected 15 actual payment records, got {m['weeks_paid']}"
     # Monetary outstanding amount accounts for the partial ₹400 (₹13,680 - ₹11,040 = ₹2,640.00, not ₹3,040.00)
     assert m["outstanding_amount"] == 2640.0
 
     # get_member_by_id() check
     members_table.select.return_value.eq.return_value.execute.return_value.data = [dict(member_data)]
-    collections_table.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = collections_data
+    loan_cycles_table.select.return_value.eq.return_value.order.return_value.limit.return_value.execute.return_value.data = []
+    collections_table.select.return_value.eq.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = collections_data
 
     single_m = mem_service.get_member_by_id(member_id)
-    assert single_m["weeks_paid"] == 14, f"Partial payment incorrectly counted as paid week: got {single_m['weeks_paid']}, expected 14"
+    assert single_m["weeks_paid"] == 15, f"Expected 15 actual payment records, got {single_m['weeks_paid']}"
     assert single_m["outstanding_amount"] == 2640.0
 
     # loan_risk_service check: verify overdue amount is ₹360.00 (not ₹760.00)
@@ -871,7 +892,7 @@ def test_partial_installment_not_counted_as_fully_paid_preserves_overdue(mock_db
     # collection_service settlement quote check: early_closure_amount is ₹2,640.00
     coll_service = CollectionService(mock_db)
     quote = coll_service.get_early_loan_closure_quote(member_id)
-    assert quote["weeks_paid"] == 14
+    assert quote["weeks_paid"] == 15
     assert quote["remaining_weeks"] == 4
     # Exact settlement amount accounts for the ₹400 partial payment: ₹2,640.00
     assert quote["early_closure_amount"] == Decimal("2640.00")

@@ -32,6 +32,7 @@ def _mock_db_with_settings(initial_expenses=None):
         mock_query.eq.return_value = mock_query
         mock_query.limit.return_value = mock_query
         mock_query.order.return_value = mock_query
+        mock_query.range.return_value = mock_query
         mock_query.gte.return_value = mock_query
         mock_query.lte.return_value = mock_query
 
@@ -90,6 +91,7 @@ class TestExpenseService:
             q.gte.return_value = q
             q.lte.return_value = q
             q.order.return_value = q
+            q.range.return_value = q
             q.limit.return_value = q
 
             if table_name == "collections":

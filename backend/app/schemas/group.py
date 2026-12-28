@@ -169,7 +169,12 @@ class GroupResponse(BaseModel):
     remarks: Optional[str] = None
     member_count: int = 0
     total_group_amount: Decimal = Decimal("0.00")
+    total_collected: Decimal = Decimal("0.00")
     weekly_installment: Optional[Decimal] = None
+    scheme_weekly_installment: Optional[Decimal] = None
+    contractual_repayment: Optional[Decimal] = None
+    scheduled_total_weeks: Optional[int] = None
+    final_installment_amount: Optional[Decimal] = None
     scheme: Optional[GroupSchemeSummary] = None
     created_at: datetime
     updated_at: datetime

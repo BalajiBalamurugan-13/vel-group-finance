@@ -136,3 +136,32 @@ export function formatPhone(phone: string): string {
   }
   return phone;
 }
+
+// ── Business Timezone (Asia/Kolkata, fixed UTC+05:30) ─────────────────────────
+
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Returns the current business date (YYYY-MM-DD) in Asia/Kolkata (IST).
+ * Uses Intl.DateTimeFormat with explicit timezone so results are independent
+ * of the browser's local timezone.
+ */
+export function getIstToday(nowMs: number = Date.now()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(nowMs));
+}
+
+/**
+ * Returns milliseconds remaining until the next 00:00:00.050 in Asia/Kolkata (IST).
+ * Used to schedule a single lightweight rollover timer with zero polling.
+ */
+export function getMsUntilNextIstMidnight(nowMs: number = Date.now()): number {
+  const istMs = nowMs + IST_OFFSET_MS;
+  const msIntoDay = ((istMs % DAY_MS) + DAY_MS) % DAY_MS;
+  return DAY_MS - msIntoDay + 50;
+}

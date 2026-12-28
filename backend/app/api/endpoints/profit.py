@@ -5,7 +5,9 @@ Endpoints for Contractual Profit and Weekly Financial Breakdown:
   GET /api/v1/profit/summary  — Contractual profit, capital deployed, collections, principal recovery
   GET /api/v1/profit/weekly   — Sunday-to-Saturday weekly financial performance
 """
+from datetime import date
 from typing import Optional
+from uuid import UUID
 from fastapi import APIRouter, Depends, Query
 from supabase import Client
 
@@ -49,4 +51,29 @@ def get_weekly_financials(
     return SuccessResponse(
         data=[b.model_dump() for b in breakdown],
         message="Weekly financial breakdown retrieved successfully.",
+    )
+
+
+@router.get("/audit", response_model=SuccessResponse)
+def get_profit_audit(
+    status: Optional[str] = Query(None, description="Filter: all|settled|settled_completed_group|settled_active_group|active|active_partial|recovered|completed|closed|anomaly"),
+    group_id: Optional[UUID] = Query(None, description="Filter by group UUID"),
+    search: Optional[str] = Query(None, description="Search by member name/code, group, location, or cycle code"),
+    from_date: Optional[date] = Query(None, description="Start date for chronological principal-first allocation"),
+    to_date: Optional[date] = Query(None, description="End date for chronological principal-first allocation"),
+    service: ProfitService = Depends(get_service),
+):
+    """
+    Lazy-loaded member-wise principal-first recovered profit audit per individual loan cycle.
+    """
+    audit = service.get_profit_audit(
+        status_filter=status,
+        group_id=group_id,
+        search=search,
+        from_date=from_date,
+        to_date=to_date,
+    )
+    return SuccessResponse(
+        data=audit.model_dump(),
+        message="Profit audit retrieved successfully.",
     )

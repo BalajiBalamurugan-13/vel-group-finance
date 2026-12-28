@@ -38,11 +38,11 @@ export function CollectionSummaryCards({
             <span className="text-[11px] font-medium text-secondary-500 uppercase tracking-wider block truncate">
               {t('dashboard.weeklyExpected')}
             </span>
-            <span className="text-[10px] text-blue-700 font-semibold block truncate">
+            <span className="text-[10px] text-primary-700 font-semibold block truncate">
               {selectedGroupName || (language === 'ta' ? `அனைத்து ${groupsCount} குழுக்கள்` : `All ${groupsCount} Groups`)}
             </span>
           </div>
-          <div className="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
+          <div className="w-8 h-8 rounded-lg bg-primary-50 text-primary-700 border border-border flex items-center justify-center shrink-0">
             <TrendingUp className="w-4 h-4" />
           </div>
         </div>

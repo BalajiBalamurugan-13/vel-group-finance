@@ -44,6 +44,9 @@ export function useCreateMember() {
       queryClient.invalidateQueries({ queryKey: MEMBERS_QUERY_KEY });
       queryClient.invalidateQueries({ queryKey: ['groups'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['record-week-preview'] });
+      queryClient.invalidateQueries({ queryKey: ['loan-risk'] });
+      queryClient.invalidateQueries({ queryKey: ['profit'] });
     },
   });
 }
@@ -68,6 +71,9 @@ export function useUpdateMember() {
       queryClient.invalidateQueries({ queryKey: ['groups'] });
       queryClient.invalidateQueries({ queryKey: ['collections'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['record-week-preview'] });
+      queryClient.invalidateQueries({ queryKey: ['loan-risk'] });
+      queryClient.invalidateQueries({ queryKey: ['profit'] });
     },
   });
 }
@@ -84,6 +90,9 @@ export function useUpdateMemberStatus() {
       });
       queryClient.invalidateQueries({ queryKey: ['groups'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['record-week-preview'] });
+      queryClient.invalidateQueries({ queryKey: ['loan-risk'] });
+      queryClient.invalidateQueries({ queryKey: ['profit'] });
     },
   });
 }
@@ -113,6 +122,9 @@ export function useEarlyLoanClosure() {
       queryClient.invalidateQueries({ queryKey: ['collections'] });
       queryClient.invalidateQueries({ queryKey: ['groups'] });
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['record-week-preview'] });
+      queryClient.invalidateQueries({ queryKey: ['loan-risk'] });
+      queryClient.invalidateQueries({ queryKey: ['profit'] });
     },
   });
 }

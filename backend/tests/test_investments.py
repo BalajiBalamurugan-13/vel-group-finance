@@ -88,7 +88,11 @@ def test_investment_service_summary():
     mock_select.order.return_value = mock_order1
     mock_order1.order.return_value = mock_order2
 
-    mock_order2.execute.return_value.data = [
+    mock_sel = MagicMock()
+    mock_ord = MagicMock()
+    mock_db.table.return_value.select.return_value = mock_sel
+    mock_sel.order.return_value = mock_ord
+    mock_ord.range.return_value.execute.return_value.data = [
         {
             "id": str(uuid4()),
             "investment_code": "INV-0001",
@@ -125,49 +129,19 @@ def test_investment_service_summary():
 
 
 def test_investment_service_derives_initial_investment_when_empty():
-    """When no explicit Initial investments exist, derives initial capital from Week 1 groups."""
+    """R8: GET /investments is strictly read-only — empty table returns 0 with zero writes or hardcoded fallbacks."""
     mock_db = MagicMock()
-
-    def mock_table(name: str):
-        t = MagicMock()
-        sel = MagicMock()
-        t.select.return_value = sel
-        if name == "investments":
-            ord1 = MagicMock()
-            ord2 = MagicMock()
-            sel.order.return_value = ord1
-            ord1.order.return_value = ord2
-            ord2.execute.return_value.data = []
-        elif name == "groups":
-            sel.execute.return_value.data = [
-                {
-                    "id": "g1",
-                    "start_date": "2026-08-09",
-                    "scheme": {"loan_amount": "10000.00"},
-                    "members": [
-                        {"id": "m1", "status": "Active"},
-                        {"id": "m2", "status": "Active"},
-                    ],
-                }
-            ]
-        elif name == "members":
-            sel.execute.return_value.data = [
-                {"id": "m1", "status": "Active", "group_id": "g1"},
-                {"id": "m2", "status": "Active", "group_id": "g1"},
-            ]
-        else:
-            sel.execute.return_value.data = []
-        return t
-
-    mock_db.table.side_effect = mock_table
+    inv_table = MagicMock()
+    inv_table.select.return_value.order.return_value.range.return_value.execute.return_value.data = []
+    mock_db.table.return_value = inv_table
 
     service = InvestmentService(mock_db)
     summary = service.get_summary()
 
-    # 2 members * 10,000 = 20,000 derived initial investment
-    assert summary["total_initial_investment"] == Decimal("20000.00")
-    assert summary["total_owner_investment"] == Decimal("20000.00")
-    assert len(summary["investments"]) == 1
-    assert summary["investments"][0]["investment_type"] == "Initial"
-    assert summary["investments"][0]["amount"] == Decimal("20000.00")
+    assert summary["total_initial_investment"] == Decimal("0.00")
+    assert summary["total_additional_investment"] == Decimal("0.00")
+    assert summary["total_owner_investment"] == Decimal("0.00")
+    assert summary["investments"] == []
+    inv_table.insert.assert_not_called()
+    inv_table.update.assert_not_called()
 

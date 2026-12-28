@@ -7,13 +7,13 @@ interface LanguageToggleProps {
   showIcon?: boolean;
 }
 
-export function LanguageToggle({ className, showIcon = true }: LanguageToggleProps) {
+export function LanguageToggle({ className, showIcon = false }: LanguageToggleProps) {
   const { language, setLanguage } = useLanguage();
 
   return (
     <div
       className={cn(
-        'inline-flex items-center rounded-lg border border-border bg-surface p-0.5 shadow-xs',
+        'inline-flex items-center rounded-lg border border-border bg-surface p-0.5',
         className,
       )}
       role="group"
@@ -29,9 +29,9 @@ export function LanguageToggle({ className, showIcon = true }: LanguageTogglePro
         type="button"
         onClick={() => setLanguage('en')}
         className={cn(
-          'flex items-center justify-center rounded-md px-2 py-1 text-xs font-semibold transition-all duration-150 min-h-[32px] min-w-[34px]',
+          'flex items-center justify-center rounded-[6px] px-2 py-1 text-[11px] font-semibold transition-colors min-h-[34px] min-w-[34px]',
           language === 'en'
-            ? 'bg-primary-600 text-white shadow-xs font-bold'
+            ? 'bg-primary-700 text-white font-bold'
             : 'text-secondary-600 hover:text-secondary-900 hover:bg-secondary-50',
         )}
         aria-pressed={language === 'en'}
@@ -42,9 +42,9 @@ export function LanguageToggle({ className, showIcon = true }: LanguageTogglePro
         type="button"
         onClick={() => setLanguage('ta')}
         className={cn(
-          'flex items-center justify-center rounded-md px-2 py-1 text-xs font-semibold transition-all duration-150 min-h-[32px] min-w-[40px]',
+          'flex items-center justify-center rounded-[6px] px-2 py-1 text-[11px] font-semibold transition-colors min-h-[34px] min-w-[38px]',
           language === 'ta'
-            ? 'bg-primary-600 text-white shadow-xs font-bold'
+            ? 'bg-primary-700 text-white font-bold'
             : 'text-secondary-600 hover:text-secondary-900 hover:bg-secondary-50',
         )}
         aria-pressed={language === 'ta'}

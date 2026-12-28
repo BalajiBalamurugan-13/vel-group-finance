@@ -270,9 +270,16 @@ def test_service_record_valid_collection(mock_db):
         "created_at": "2026-08-16T12:00:00Z",
     }]
 
-    # 6. Paid weeks count
-    mock_paid_exec = MagicMock()
-    mock_paid_exec.data = [{"id": MOCK_COLLECTION_ID}]
+    # 6. Paid history after insert (includes newly inserted Week 1)
+    mock_paid_after_exec = MagicMock()
+    mock_paid_after_exec.data = [{"id": MOCK_COLLECTION_ID, "week_number": 1, "amount_paid": 760.00}]
+
+    mock_collections_tbl = MagicMock()
+    mock_collections_tbl.select.return_value.eq.return_value.eq.return_value.execute.side_effect = [
+        mock_dup_exec,
+        mock_paid_after_exec,
+    ]
+    mock_collections_tbl.insert.return_value.execute.return_value = mock_insert_exec
 
     def table_router(table_name):
         mock_tbl = MagicMock()
@@ -283,9 +290,7 @@ def test_service_record_valid_collection(mock_db):
         elif table_name == "collectors":
             mock_tbl.select.return_value.eq.return_value.limit.return_value.execute.return_value = mock_collector_exec
         elif table_name == "collections":
-            mock_tbl.select.return_value.eq.return_value.eq.return_value.eq.return_value.execute.return_value = mock_dup_exec
-            mock_tbl.select.return_value.eq.return_value.eq.return_value.execute.return_value = mock_paid_exec
-            mock_tbl.insert.return_value.execute.return_value = mock_insert_exec
+            return mock_collections_tbl
         return mock_tbl
 
     mock_db.table.side_effect = table_router
@@ -317,7 +322,7 @@ def test_service_duplicate_weekly_payment_rejected_409(mock_db):
 
     # Existing payment for Week 1 exists
     mock_dup_exec = MagicMock()
-    mock_dup_exec.data = [{"id": MOCK_COLLECTION_ID, "payment_status": "Paid"}]
+    mock_dup_exec.data = [{"id": MOCK_COLLECTION_ID, "week_number": 1, "amount_paid": 760.00, "payment_status": "Paid"}]
 
     def table_router(table_name):
         mock_tbl = MagicMock()
@@ -326,7 +331,7 @@ def test_service_duplicate_weekly_payment_rejected_409(mock_db):
         elif table_name == "loan_cycles":
             mock_tbl.select.return_value.eq.return_value.order.return_value.limit.return_value.execute.return_value = mock_cycle_exec
         elif table_name == "collections":
-            mock_tbl.select.return_value.eq.return_value.eq.return_value.eq.return_value.execute.return_value = mock_dup_exec
+            mock_tbl.select.return_value.eq.return_value.eq.return_value.execute.return_value = mock_dup_exec
         return mock_tbl
 
     mock_db.table.side_effect = table_router
@@ -374,7 +379,7 @@ def test_service_week_number_exceeding_scheme_rejected_400(mock_db):
         service.record_collection(data)
 
     assert exc.value.status_code == 400
-    assert "maximum week" in exc.value.detail.lower()
+    assert "maximum scheduled week" in exc.value.detail.lower()
 
 
 def test_service_collection_on_draft_group_rejected_400(mock_db):
@@ -432,34 +437,24 @@ def test_service_final_week_payment_marks_member_completed(mock_db):
         "created_at": "2026-08-16T12:00:00Z",
     }]
 
-    # 18 paid weeks returned -> full repayment
-    mock_paid_exec = MagicMock()
-    mock_paid_exec.data = [{"id": str(uuid4())} for _ in range(18)]
+    # Pre-insert: Weeks 1..17 paid (17 × 760 = 12,920; ₹760 remaining)
+    mock_paid_before_exec = MagicMock()
+    mock_paid_before_exec.data = [
+        {"id": str(uuid4()), "week_number": w, "amount_paid": 760.00}
+        for w in range(1, 18)
+    ]
+    # Post-insert: Weeks 1..18 paid (18 × 760 = 13,680; ₹0 remaining -> Completed)
+    mock_paid_after_exec = MagicMock()
+    mock_paid_after_exec.data = mock_paid_before_exec.data + [
+        {"id": MOCK_COLLECTION_ID, "week_number": 18, "amount_paid": 760.00}
+    ]
 
-    # Mock collections queries based on week_number parameter
-    def mock_collections_select(*args, **kwargs):
-        mock_chain = MagicMock()
-        def eq_handler(col, val):
-            mock_sub = MagicMock()
-            def eq_handler_2(col2, val2):
-                mock_sub_2 = MagicMock()
-                def eq_handler_3(col3, val3):
-                    mock_res = MagicMock()
-                    if val == str(MOCK_CYCLE_ID) and val2 == 17:  # week 17 sequential check
-                        mock_res.execute.return_value.data = [{"id": "week-17-id", "payment_status": "Paid"}]
-                    elif val == str(MOCK_CYCLE_ID) and val2 == 18:  # week 18 dup check
-                        mock_res.execute.return_value.data = []
-                    else:
-                        mock_res.execute.return_value.data = []
-                    return mock_res
-                mock_sub_2.eq.side_effect = eq_handler_3
-                mock_sub_2.execute.return_value.data = mock_paid_exec.data
-                return mock_sub_2
-            mock_sub.eq.side_effect = eq_handler_2
-            mock_sub.execute.return_value.data = mock_paid_exec.data
-            return mock_sub
-        mock_chain.eq.side_effect = eq_handler
-        return mock_chain
+    mock_collections_tbl = MagicMock()
+    mock_collections_tbl.select.return_value.eq.return_value.eq.return_value.execute.side_effect = [
+        mock_paid_before_exec,
+        mock_paid_after_exec,
+    ]
+    mock_collections_tbl.insert.return_value.execute.return_value = mock_insert_exec
 
     def table_router(table_name):
         mock_tbl = MagicMock()
@@ -472,8 +467,7 @@ def test_service_final_week_payment_marks_member_completed(mock_db):
         elif table_name == "collectors":
             mock_tbl.select.return_value.eq.return_value.limit.return_value.execute.return_value = mock_collector_exec
         elif table_name == "collections":
-            mock_tbl.select.side_effect = mock_collections_select
-            mock_tbl.insert.return_value.execute.return_value = mock_insert_exec
+            return mock_collections_tbl
         return mock_tbl
 
     mock_db.table.side_effect = table_router
@@ -615,32 +609,20 @@ def test_service_sequential_week_accepted_when_previous_paid(mock_db):
         "created_at": "2026-08-16T12:00:00Z",
     }]
 
-    mock_paid_count_exec = MagicMock()
-    mock_paid_count_exec.data = [{"id": str(uuid4())}, {"id": str(uuid4())}]
+    mock_paid_before_exec = MagicMock()
+    mock_paid_before_exec.data = [{"id": "week-1-id", "week_number": 1, "amount_paid": 760.00}]
+    mock_paid_after_exec = MagicMock()
+    mock_paid_after_exec.data = [
+        {"id": "week-1-id", "week_number": 1, "amount_paid": 760.00},
+        {"id": MOCK_COLLECTION_ID, "week_number": 2, "amount_paid": 760.00},
+    ]
 
-    def mock_collections_select(*args, **kwargs):
-        mock_chain = MagicMock()
-        def eq_handler(col, val):
-            mock_sub = MagicMock()
-            def eq_handler_2(col2, val2):
-                mock_sub_2 = MagicMock()
-                def eq_handler_3(col3, val3):
-                    mock_res = MagicMock()
-                    if val == str(MOCK_CYCLE_ID) and val2 == 1:  # week 1 sequential check
-                        mock_res.execute.return_value.data = [{"id": "week-1-id", "payment_status": "Paid"}]
-                    elif val == str(MOCK_CYCLE_ID) and val2 == 2:  # week 2 dup check
-                        mock_res.execute.return_value.data = []
-                    else:
-                        mock_res.execute.return_value.data = []
-                    return mock_res
-                mock_sub_2.eq.side_effect = eq_handler_3
-                mock_sub_2.execute.return_value.data = mock_paid_count_exec.data
-                return mock_sub_2
-            mock_sub.eq.side_effect = eq_handler_2
-            mock_sub.execute.return_value.data = mock_paid_count_exec.data
-            return mock_sub
-        mock_chain.eq.side_effect = eq_handler
-        return mock_chain
+    mock_collections_tbl = MagicMock()
+    mock_collections_tbl.select.return_value.eq.return_value.eq.return_value.execute.side_effect = [
+        mock_paid_before_exec,
+        mock_paid_after_exec,
+    ]
+    mock_collections_tbl.insert.return_value.execute.return_value = mock_insert_exec
 
     def table_router(table_name):
         mock_tbl = MagicMock()
@@ -651,8 +633,7 @@ def test_service_sequential_week_accepted_when_previous_paid(mock_db):
         elif table_name == "collectors":
             mock_tbl.select.return_value.eq.return_value.limit.return_value.execute.return_value = mock_collector_exec
         elif table_name == "collections":
-            mock_tbl.select.side_effect = mock_collections_select
-            mock_tbl.insert.return_value.execute.return_value = mock_insert_exec
+            return mock_collections_tbl
         return mock_tbl
 
     mock_db.table.side_effect = table_router
@@ -764,21 +745,25 @@ def test_service_weekly_summary_current_week_and_full_cycle(mock_db):
     }]
 
     # 5 active members
-    active_members = [{"id": str(uuid4())} for _ in range(5)]
+    active_members = [{"id": str(uuid4()), "group_id": MOCK_GROUP_ID, "status": "Active"} for _ in range(5)]
 
     # 1 collected payment for week 1 of 760.00
     colls = [
-        {"amount_paid": "760.00", "week_number": 1, "payment_date": date.today().isoformat()},
+        {"group_id": MOCK_GROUP_ID, "amount_paid": "760.00", "week_number": 1, "payment_date": date.today().isoformat()},
     ]
 
     def table_router(table_name):
         mock_tbl = MagicMock()
         if table_name == "groups":
-            mock_tbl.select.return_value.eq.return_value.execute.return_value.data = groups
+            mock_tbl.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = groups
         elif table_name == "members":
-            mock_tbl.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = active_members
+            mock_tbl.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = active_members
+        elif table_name == "loan_cycles":
+            mock_tbl.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = []
         elif table_name == "collections":
-            mock_tbl.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = colls
+            mock_tbl.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = colls
+        elif table_name == "settings":
+            mock_tbl.select.return_value.order.return_value.range.return_value.execute.return_value.data = []
         return mock_tbl
 
     mock_db.table.side_effect = table_router
@@ -974,7 +959,7 @@ class TestWeeklySummaryPaymentDateCalculation:
             },
         }]
 
-        active_members = [{"id": str(uuid4())} for _ in range(5)]  # 5 members, expected = 3800
+        active_members = [{"id": str(uuid4()), "group_id": group_id, "status": "Active"} for _ in range(5)]  # 5 members, expected = 3800
 
         # Payment recorded with global business week number, payment_date in current week
         payment_date_in_week = week_start.isoformat()  # Sunday of current week
@@ -988,17 +973,17 @@ class TestWeeklySummaryPaymentDateCalculation:
         def table_router(table_name):
             mock_tbl = MagicMock()
             if table_name == "groups":
-                mock_tbl.select.return_value.eq.return_value.execute.return_value.data = groups
+                mock_tbl.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = groups
             elif table_name == "members":
-                mock_tbl.select.return_value.in_.return_value.eq.return_value.execute.return_value.data = active_members
-                mock_tbl.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = active_members
+                mock_tbl.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = active_members
+            elif table_name == "loan_cycles":
+                mock_tbl.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = []
             elif table_name == "collections":
-                # Bulk paginated fetch
                 page_mock = MagicMock()
                 page_mock.data = colls
-                mock_tbl.select.return_value.in_.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value = page_mock
-                # Fallback per-group fetch
-                mock_tbl.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = colls
+                mock_tbl.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value = page_mock
+            elif table_name == "settings":
+                mock_tbl.select.return_value.order.return_value.range.return_value.execute.return_value.data = []
             return mock_tbl
 
         mock_db.table.side_effect = table_router
@@ -1047,7 +1032,7 @@ class TestWeeklySummaryPaymentDateCalculation:
             },
         }]
 
-        active_members = [{"id": str(uuid4())} for _ in range(3)]
+        active_members = [{"id": str(uuid4()), "group_id": group_id, "status": "Active"} for _ in range(3)]
 
         colls = [{
             "group_id": group_id,
@@ -1059,15 +1044,17 @@ class TestWeeklySummaryPaymentDateCalculation:
         def table_router(table_name):
             mock_tbl = MagicMock()
             if table_name == "groups":
-                mock_tbl.select.return_value.eq.return_value.execute.return_value.data = groups
+                mock_tbl.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = groups
             elif table_name == "members":
-                mock_tbl.select.return_value.in_.return_value.eq.return_value.execute.return_value.data = active_members
-                mock_tbl.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = active_members
+                mock_tbl.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = active_members
+            elif table_name == "loan_cycles":
+                mock_tbl.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = []
             elif table_name == "collections":
                 page_mock = MagicMock()
                 page_mock.data = colls
-                mock_tbl.select.return_value.in_.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value = page_mock
-                mock_tbl.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = colls
+                mock_tbl.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value = page_mock
+            elif table_name == "settings":
+                mock_tbl.select.return_value.order.return_value.range.return_value.execute.return_value.data = []
             return mock_tbl
 
         mock_db.table.side_effect = table_router

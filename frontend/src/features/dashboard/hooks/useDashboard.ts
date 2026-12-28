@@ -16,6 +16,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { dashboardApi } from '../api/dashboardApi';
 
 export const DASHBOARD_QUERY_KEY = ['dashboard'] as const;
+export const DASHBOARD_DISBURSEMENTS_QUERY_KEY = ['dashboard', 'disbursements'] as const;
 export const MIGRATION_STATUS_QUERY_KEY = ['dashboard', 'migration-status'] as const;
 
 export function useDashboard() {
@@ -24,6 +25,15 @@ export function useDashboard() {
     queryFn: dashboardApi.getSummary,
     // Refresh every 2 minutes in the background for live field use
     staleTime: 2 * 60 * 1000,
+  });
+}
+
+export function useCashDisbursements(enabled: boolean) {
+  return useQuery({
+    queryKey: DASHBOARD_DISBURSEMENTS_QUERY_KEY,
+    queryFn: dashboardApi.getDisbursements,
+    enabled,
+    staleTime: 60 * 1000,
   });
 }
 

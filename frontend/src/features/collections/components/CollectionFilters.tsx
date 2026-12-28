@@ -15,8 +15,10 @@ export function CollectionFilters({
   groups,
   onFilterChange,
 }: CollectionFiltersProps) {
-  const { t } = useLanguage();
-  const activeGroups = groups.filter((g) => g.status === 'Active');
+  const { t, language } = useLanguage();
+  // Show all groups in the HISTORY filter so completed groups (e.g. settled loans)
+  // remain filterable for viewing/editing/reversal. New payment modals filter strictly to Active.
+  const filterGroups = groups;
 
   const handleGroupChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     onFilterChange({
@@ -72,9 +74,10 @@ export function CollectionFilters({
             aria-label={t('dashboard.filterAllGroups')}
           >
             <option value="All">{t('dashboard.filterAllGroups')}</option>
-            {activeGroups.map((g) => (
+            {filterGroups.map((g) => (
               <option key={g.id} value={g.id}>
                 {g.group_name} ({g.location})
+                {g.status !== 'Active' ? ` — ${g.status === 'Completed' && language === 'ta' ? 'முடிந்தது' : g.status}` : ''}
               </option>
             ))}
           </Select>

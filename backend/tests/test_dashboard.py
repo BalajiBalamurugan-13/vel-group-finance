@@ -72,6 +72,7 @@ def _mock_db(tables: dict[str, list[dict]]) -> MagicMock:
         mock_query.lte.return_value = mock_query
         mock_query.order.return_value = mock_query
         mock_query.limit.return_value = mock_query
+        mock_query.range.return_value = mock_query
 
         mock_table.select.return_value = mock_query
         return mock_table
@@ -302,14 +303,14 @@ class TestTotalOutstanding:
                 }
             ],
             "collections": [
-                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid"},
-                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid"},
-                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid"},
-                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid"},
-                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid"},
-                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid"},
-                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid"},
-                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid"},
+                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid", "amount_paid": "760.00"},
+                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid", "amount_paid": "760.00"},
+                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid", "amount_paid": "760.00"},
+                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid", "amount_paid": "760.00"},
+                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid", "amount_paid": "760.00"},
+                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid", "amount_paid": "760.00"},
+                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid", "amount_paid": "760.00"},
+                {"loan_cycle_id": CYCLE_ID_1, "payment_status": "Paid", "amount_paid": "760.00"},
             ],
             "loan_transactions": [],
             "groups": [],
@@ -725,18 +726,13 @@ class TestClosedCycleExcludedFromOutstanding:
         mock that returns empty data when status=Active is filtered (simulating
         the DB correctly excluding Closed cycles).
         """
-        from unittest.mock import MagicMock, call
-        db = MagicMock()
-
-        # Simulate: .eq("status", "Active") returns NO cycles (all are Closed in DB)
-        empty_result = MagicMock()
-        empty_result.data = []
-
-        # Configure the loan_cycles chain: .select(...).eq("status","Active").execute()
-        db.table.return_value.select.return_value.eq.return_value.execute.return_value = empty_result
-
-        # Other tables return empty results too
-        db.table.return_value.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = []
+        db = _mock_db({
+            "loan_cycles": [],
+            "collections": [],
+            "loan_transactions": [],
+            "groups": [],
+            "members": [],
+        })
 
         svc = DashboardService(db)
         result = svc.get_summary()
@@ -864,6 +860,8 @@ class TestInvestmentAndMigration:
             q.select.return_value = q
             q.eq.return_value = q
             q.in_.return_value = q
+            q.order.return_value = q
+            q.range.return_value = q
             q.limit.return_value = q
 
             if name == "collections":

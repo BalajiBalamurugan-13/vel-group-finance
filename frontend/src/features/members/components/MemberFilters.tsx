@@ -30,6 +30,7 @@ export function MemberFilters({
     { label: language === 'ta' ? 'அனைத்தும்' : 'All', value: 'All' },
     { label: language === 'ta' ? 'செயலில்' : 'Active', value: 'Active' },
     { label: language === 'ta' ? 'முடிந்தது' : 'Completed', value: 'Completed' },
+    { label: language === 'ta' ? 'மூடப்பட்டது' : 'Closed', value: 'Closed' },
   ];
 
   return (

@@ -15,11 +15,26 @@ Business Rules:
     - Week 6: 2026-09-13 (Sun) to 2026-09-19 (Sat)
     - Week 7: 2026-09-20 (Sun) to 2026-09-26 (Sat)
 """
-from datetime import date, datetime, timedelta
-from typing import Tuple, Union
+from datetime import date, datetime, timedelta, timezone
+from typing import Optional, Tuple, Union
 
 # Single source of truth for business start date
 BUSINESS_START_DATE: date = date(2026, 8, 9)
+
+# Fixed India Standard Time (Asia/Kolkata, UTC+05:30; no DST since 1945).
+# Avoids tzdata runtime dependency on minimal Linux containers (e.g. Render free tier).
+IST_TIMEZONE = timezone(timedelta(hours=5, minutes=30), name="Asia/Kolkata")
+
+
+def get_ist_today(now: Optional[datetime] = None) -> date:
+    """
+    Returns the current business date in Asia/Kolkata (IST, UTC+05:30).
+    Accepts an optional datetime (assumed UTC if naive) for deterministic testing.
+    """
+    ref = now if now is not None else datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    return ref.astimezone(IST_TIMEZONE).date()
 
 
 def get_business_week(target_date: Union[date, datetime, str]) -> int:
@@ -70,6 +85,6 @@ def get_week_date_range(week_number: int) -> Tuple[date, date]:
 
 def get_current_business_week() -> int:
     """
-    Returns the business week number for today's date.
+    Returns the business week number for today's business date in Asia/Kolkata.
     """
-    return get_business_week(date.today())
+    return get_business_week(get_ist_today())

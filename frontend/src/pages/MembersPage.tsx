@@ -152,7 +152,7 @@ export function MembersPage() {
 
       {/* Header */}
       <div className="mb-4 flex items-center justify-between gap-3">
-        <h1 className="text-xl font-semibold text-secondary-900">
+        <h1 className="text-[22px] sm:text-[26px] font-semibold tracking-tight text-secondary-900">
           {t('members.title')}
         </h1>
         <Button

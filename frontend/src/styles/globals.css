@@ -161,10 +161,42 @@
 .mobile-layout-content {
   flex: 1;
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch; /* smooth momentum scrolling on iOS */
-  /* Pad top for fixed header (h-14 = 56px) and bottom for fixed nav (64px nav + 20px breathing room + safe area) */
-  padding-top: 56px;
-  padding-bottom: calc(84px + env(safe-area-inset-bottom, 0px));
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  padding-top: calc(58px + env(safe-area-inset-top, 0px));
+  padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+}
+
+/* ── Cobalt Digital Banking Hero Card ────────────────────────────────────── */
+.cobalt-hero {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  color: #ffffff;
+  background: linear-gradient(135deg, var(--color-hero-start), var(--color-hero-end));
+  box-shadow: 0 10px 28px -8px rgb(16 32 67 / 0.22);
+}
+
+.cobalt-hero::after {
+  content: '';
+  position: absolute;
+  width: 260px;
+  height: 260px;
+  right: -115px;
+  top: -125px;
+  border-radius: 9999px;
+  border: 1px solid rgb(255 255 255 / 0.22);
+  box-shadow:
+    0 0 0 22px rgb(91 128 255 / 0.14),
+    0 0 0 44px rgb(91 128 255 / 0.08),
+    0 0 0 66px rgb(91 128 255 / 0.05);
+  pointer-events: none;
+  z-index: -1;
+}
+
+/* Tabular banking figures */
+.font-mono {
+  font-variant-numeric: tabular-nums;
 }
 
 /* ── Base Layer: Resets, Typography & Interactive Defaults ──────────────── */
@@ -284,103 +316,18 @@
   transition-duration: var(--duration-normal);
 }
 
-/* ── VEL Finance Glowing Watermark ───────────────────────────────────────── */
-/*
- * Branded background watermark with golden aura glow using the VEL Finance emblem.
- * Applied across all pages in both mobile and desktop layouts.
- * ::before provides a warm glowing gold aura behind the content.
- * ::after provides an authentic banknote-style watermark over white card surfaces (multiply blend).
- */
+/* ── Restrained VEL Brand Backdrop ───────────────────────────────────────── */
 .vel-content-area {
   position: relative;
   isolation: isolate;
 }
 
-/* 1. Golden Glowing Aura behind content */
 .vel-content-area::before {
-  content: '';
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: 290px;
-  height: 290px;
-  background-image: url('/images/vel-logo-gold.png');
-  background-size: contain;
-  background-repeat: no-repeat;
-  background-position: center;
-  opacity: 0.28;
-  filter: drop-shadow(0 0 25px rgba(234, 179, 8, 0.8))
-          drop-shadow(0 0 50px rgba(245, 158, 11, 0.55))
-          drop-shadow(0 0 90px rgba(217, 119, 6, 0.35));
-  pointer-events: none;
-  user-select: none;
-  z-index: -1;
-  animation: vel-golden-glow 6s ease-in-out infinite alternate;
+  content: none;
 }
 
-/* 2. Soft watermark visible on white cards */
 .vel-content-area::after {
-  content: '';
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: 290px;
-  height: 290px;
-  background-image: url('/images/vel-logo-gold.png');
-  background-size: contain;
-  background-repeat: no-repeat;
-  background-position: center;
-  opacity: 0.10;
-  mix-blend-mode: multiply;
-  pointer-events: none;
-  user-select: none;
-  z-index: 5;
-}
-
-@media (min-width: 1024px) {
-  .vel-content-area::before,
-  .vel-content-area::after {
-    width: 440px;
-    height: 440px;
-    left: calc(50% + 120px); /* Balance with desktop sidebar width */
-  }
-}
-
-/* Mobile performance: simplify heavy drop-shadow animation to reduce GPU load.
- * This prevents "Can't open this page" crashes on lower-end mobile devices.
- * The watermark is still visible but uses a simpler, static filter. */
-@media (max-width: 1023px) {
-  .vel-content-area::before {
-    filter: drop-shadow(0 0 20px rgba(234, 179, 8, 0.5));
-    animation: none; /* Disable the heavy glow animation on mobile */
-    opacity: 0.22;
-  }
-}
-
-/* Accessibility: respect user's motion preferences */
-@media (prefers-reduced-motion: reduce) {
-  .vel-content-area::before {
-    animation: none;
-  }
-}
-
-@keyframes vel-golden-glow {
-  0% {
-    filter: drop-shadow(0 0 20px rgba(234, 179, 8, 0.65))
-            drop-shadow(0 0 45px rgba(245, 158, 11, 0.45))
-            drop-shadow(0 0 75px rgba(217, 119, 6, 0.25));
-    opacity: 0.25;
-    transform: translate(-50%, -50%) scale(0.98);
-  }
-  100% {
-    filter: drop-shadow(0 0 35px rgba(245, 158, 11, 0.95))
-            drop-shadow(0 0 70px rgba(234, 179, 8, 0.7))
-            drop-shadow(0 0 115px rgba(217, 119, 6, 0.45));
-    opacity: 0.34;
-    transform: translate(-50%, -50%) scale(1.02);
-  }
+  content: none;
 }
 
 /* ── Modal Responsive Styling ────────────────────────────────────────────── */

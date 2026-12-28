@@ -126,10 +126,10 @@ export function GroupCard({
             </div>
           </div>
 
-          {/* Members */}
+          {/* Active Members */}
           <div className="text-center">
             <div className="text-[10px] font-semibold uppercase tracking-wider text-secondary-400">
-              {language === 'ta' ? 'உறுப்பினர்கள்' : 'Members'}
+              {language === 'ta' ? 'செயல் உறுப்பினர்' : 'Active Members'}
             </div>
             <div className="text-xs font-bold text-secondary-900 mt-0.5 flex items-center justify-center gap-1">
               <Users className="h-3 w-3 text-secondary-400" />

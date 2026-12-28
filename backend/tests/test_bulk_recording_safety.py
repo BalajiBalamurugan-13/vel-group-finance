@@ -200,9 +200,11 @@ def test_whole_week_handles_over_1000_members_paginated():
     mock_cycles = MagicMock()
     mock_collections = MagicMock()
 
-    mock_groups.select.return_value.eq.return_value.order.return_value.execute.return_value.data = [
+    grp_rows = [
         {"id": g1_id, "group_name": "Group 1", "group_code": "GRP-0001", "status": "Active", "start_date": "2026-08-09", "weekly_installment": 760.0, "scheme": {"total_weeks": 18, "weekly_installment": 760.0}}
     ]
+    mock_groups.select.return_value.eq.return_value.order.return_value.execute.return_value.data = grp_rows
+    mock_groups.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = grp_rows
 
     # Each call to range(start, end) returns a 1000-row slice
     def paginated_side_effect(rows):
@@ -215,8 +217,11 @@ def test_whole_week_handles_over_1000_members_paginated():
         return _range
 
     mock_members.select.return_value.eq.return_value.in_.return_value.order.return_value.range.side_effect = paginated_side_effect(members_all)
+    mock_members.select.return_value.eq.return_value.order.return_value.range.side_effect = paginated_side_effect(members_all)
     mock_cycles.select.return_value.eq.return_value.in_.return_value.order.return_value.range.side_effect = paginated_side_effect(cycles_all)
+    mock_cycles.select.return_value.eq.return_value.order.return_value.range.side_effect = paginated_side_effect(cycles_all)
     mock_collections.select.return_value.in_.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = []
+    mock_collections.select.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = []
 
     def insert_side_effect(chunk):
         m = MagicMock()

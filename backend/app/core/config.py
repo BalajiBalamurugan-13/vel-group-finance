@@ -55,10 +55,19 @@ class Settings(BaseSettings):
     ENFORCE_ATOMIC_EARLY_CLOSURE: bool = False
 
     # ── Supabase ───────────────────────────────────────────────────────────────
-    # Both are required for the Supabase client.
-    # The application will raise a clear error if these are missing.
+    # Both URL and SERVICE_ROLE_KEY are required for backend DB access.
+    # SUPABASE_ANON_KEY is used strictly server-side for email/password sign-in.
     SUPABASE_URL: str = ""
     SUPABASE_SERVICE_ROLE_KEY: str = ""
+    SUPABASE_ANON_KEY: str = ""
+
+    # ── Private Family Authentication & Authorization ──────────────────────────
+    # Fail-closed: AUTH_REQUIRED defaults to True.
+    # ALLOWED_FAMILY_EMAILS is a comma-separated list of approved family emails
+    # configured ONLY in environment variables (never hardcoded or committed).
+    AUTH_REQUIRED: bool = True
+    ALLOWED_FAMILY_EMAILS: str = ""
+    AUTH_CACHE_TTL_SECONDS: float = 30.0
 
     # ── CORS ───────────────────────────────────────────────────────────────────
     # Comma-separated list of allowed origins.
@@ -83,6 +92,14 @@ class Settings(BaseSettings):
                     if origin not in origins:
                         origins.append(origin)
         return origins
+
+    def get_allowed_family_emails(self) -> set[str]:
+        """Return normalized lowercase set of explicitly approved family emails."""
+        return {
+            email.strip().lower()
+            for email in self.ALLOWED_FAMILY_EMAILS.split(",")
+            if email.strip()
+        }
 
     @property
     def is_development(self) -> bool:

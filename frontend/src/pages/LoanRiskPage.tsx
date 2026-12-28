@@ -51,34 +51,27 @@ export function LoanRiskPage() {
   return (
     <PageContainer>
       {/* ── Page Header ─────────────────────────────────────────────────── */}
-      <div className="mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="h-6 w-6 text-amber-600" />
-            <h1 className="text-xl font-bold text-secondary-900">
-              {t('loanRisk.title')}
-            </h1>
-          </div>
-          <p className="text-xs text-secondary-500 mt-0.5">
-            {t('loanRisk.subtitle')}
-          </p>
+      <div className="mb-5 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <AlertTriangle className="h-5 w-5 text-warning-600" />
+          <h1 className="text-[22px] sm:text-[26px] font-semibold tracking-tight text-secondary-900">
+            {t('loanRisk.title')}
+          </h1>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => refetch()}
-            disabled={isFetching}
-            leftIcon={
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${isFetching ? 'animate-spin' : ''}`}
-              />
-            }
-          >
-            {language === 'ta' ? 'புதுப்பி' : 'Refresh'}
-          </Button>
-        </div>
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={() => refetch()}
+          disabled={isFetching}
+          leftIcon={
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${isFetching ? 'animate-spin text-primary-600' : ''}`}
+            />
+          }
+        >
+          {language === 'ta' ? 'புதுப்பி' : 'Refresh'}
+        </Button>
       </div>
 
       <div className="space-y-4">

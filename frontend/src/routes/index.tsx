@@ -27,6 +27,7 @@ import { LoanRiskPage } from '@/pages/LoanRiskPage';
 import { PlacesPage } from '@/pages/PlacesPage';
 import { CollectionSheetPage } from '@/pages/CollectionSheetPage';
 import { SchemesPage } from '@/pages/SchemesPage';
+import { SettingsPage } from '@/pages/SettingsPage';
 import { NotFoundPage } from '@/pages/NotFoundPage';
 
 // ── Route Definitions ─────────────────────────────────────────────────────────
@@ -83,7 +84,7 @@ export const routes: RouteObject[] = [
       },
       {
         path: ROUTES.SETTINGS,
-        element: <Navigate to={ROUTES.DASHBOARD} replace />,
+        element: <SettingsPage />,
       },
       {
         path: ROUTES.SCHEMES,

@@ -1,3 +1,4 @@
+import concurrent.futures
 import logging
 import re
 from datetime import date
@@ -10,7 +11,9 @@ from supabase import Client
 
 from app.core.business_week import get_business_week
 from app.core.finance_calc import (
+    calculate_repayment_schedule,
     get_effective_weekly_installment,
+    get_scheme_weekly_installment,
     load_overrides,
     set_group_override,
 )
@@ -42,9 +45,6 @@ class GroupService:
 
     def __init__(self, db: Client):
         self.db = db
-        from app.core import finance_calc
-        if not finance_calc._CACHE_INITIALIZED:
-            load_overrides(self.db)
 
     def suggest_next_group_name(self, location: str) -> dict:
         """
@@ -114,52 +114,124 @@ class GroupService:
         search: Optional[str] = None,
     ) -> list[dict]:
         """
-        Get all groups with joined Scheme data and dynamic calculations.
+        Get all groups with joined Scheme data and dynamic calculations
+        (paginated by unique `id`, including cumulative `total_collected`).
         Supports filtering by status, location, and name search.
         """
-        query = self.db.table("groups").select("*, scheme:schemes(*)")
-
-        if status:
-            query = query.eq("status", status.value)
-        if location:
-            query = query.ilike("location", f"%{location.strip()}%")
-        if search:
-            query = query.ilike("group_name", f"%{search.strip()}%")
-
-        query = query.order("created_at", desc=False)
-        response = query.execute()
-
-        groups = response.data or []
-        if not groups:
-            return groups
-
-        # High performance: bulk-fetch active member counts in 1 single query instead of N individual queries
-        group_ids = [str(g["id"]) for g in groups if "id" in g and g["id"]]
+        unfiltered = not status and not location and not search
         counts_map: dict[str, int] = {}
-        if group_ids:
-            try:
-                m_res = (
-                    self.db.table("members")
-                    .select("group_id")
-                    .in_("group_id", group_ids)
-                    .eq("status", "Active")
-                    .execute()
+        collected_map: dict[str, Decimal] = {}
+
+        if unfiltered:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+                f_grps = executor.submit(
+                    _fetch_all_group_rows,
+                    self.db,
+                    "groups",
+                    "*, scheme:schemes(*)",
+                    lambda q: q,
                 )
-                for row in m_res.data or []:
-                    gid = str(row.get("group_id") or "")
+                f_mems = executor.submit(
+                    _fetch_all_group_rows,
+                    self.db,
+                    "members",
+                    "id, group_id, status",
+                    lambda q: q.eq("status", "Active"),
+                )
+                f_cols = executor.submit(
+                    _fetch_all_group_rows,
+                    self.db,
+                    "collections",
+                    "id, group_id, amount_paid, payment_status",
+                    lambda q: q.eq("payment_status", "Paid"),
+                )
+                f_ov = executor.submit(load_overrides, self.db)
+
+                groups = f_grps.result()
+                m_rows = f_mems.result()
+                c_rows = f_cols.result()
+                overrides = f_ov.result()
+
+            if not groups:
+                return groups
+            group_ids = [str(g["id"]) for g in groups if g.get("id")]
+            for row in m_rows:
+                if row.get("status") not in (None, "Active"):
+                    continue
+                gid = str(row.get("group_id") or "")
+                if gid:
                     counts_map[gid] = counts_map.get(gid, 0) + 1
-            except Exception as e:
-                logger.error("Failed to bulk query active members for groups: %s", e)
+            for row in c_rows:
+                if row.get("payment_status") not in (None, "Paid"):
+                    continue
+                gid = str(row.get("group_id") or "")
+                if gid:
+                    collected_map[gid] = collected_map.get(gid, Decimal("0.00")) + Decimal(str(row.get("amount_paid") or "0.00"))
+        else:
+            def _apply_group_filters(q):
+                if status:
+                    q = q.eq("status", status.value)
+                if location:
+                    q = q.ilike("location", f"%{location.strip()}%")
+                if search:
+                    q = q.ilike("group_name", f"%{search.strip()}%")
+                return q
+
+            groups = _fetch_all_group_rows(
+                self.db,
+                "groups",
+                "*, scheme:schemes(*)",
+                _apply_group_filters,
+            )
+            if not groups:
+                return groups
+            overrides = load_overrides(self.db)
+            group_ids = [str(g["id"]) for g in groups if g.get("id")]
+            if group_ids:
+                for idx in range(0, len(group_ids), 200):
+                    chunk = group_ids[idx : idx + 200]
+                    m_rows = _fetch_all_group_rows(
+                        self.db,
+                        "members",
+                        "id, group_id",
+                        lambda q, c=chunk: q.in_("group_id", c).eq("status", "Active"),
+                    )
+                    for row in m_rows:
+                        gid = str(row.get("group_id") or "")
+                        if gid:
+                            counts_map[gid] = counts_map.get(gid, 0) + 1
+
+                    c_rows = _fetch_all_group_rows(
+                        self.db,
+                        "collections",
+                        "id, group_id, amount_paid, payment_status",
+                        lambda q, c=chunk: q.in_("group_id", c).eq("payment_status", "Paid"),
+                    )
+                    for row in c_rows:
+                        if row.get("payment_status") not in (None, "Paid"):
+                            continue
+                        gid = str(row.get("group_id") or "")
+                        if gid:
+                            amt = Decimal(str(row.get("amount_paid") or "0.00"))
+                            collected_map[gid] = collected_map.get(gid, Decimal("0.00")) + amt
+
+        groups.sort(key=lambda g: (str(g.get("created_at") or ""), str(g.get("id") or "")))
 
         for g in groups:
             gid = str(g.get("id") or "")
-            self._enrich_dynamic_fields(g, member_count=counts_map.get(gid) if group_ids else None)
+            self._enrich_dynamic_fields(
+                g,
+                member_count=counts_map.get(gid, 0) if group_ids else None,
+                total_collected=collected_map.get(gid, Decimal("0.00")) if group_ids else Decimal("0.00"),
+                overrides=overrides,
+            )
 
         return groups
 
     def get_group_by_id(self, group_id: UUID) -> dict:
         """
-        Get a single group by ID with joined scheme and computed stats.
+        Get a single group by ID with joined scheme and computed stats
+        (including cumulative `total_collected`).
         """
         response = (
             self.db.table("groups")
@@ -171,7 +243,19 @@ class GroupService:
             raise HTTPException(status_code=404, detail="Group not found")
 
         group = response.data[0]
-        self._enrich_dynamic_fields(group)
+        gid = str(group["id"])
+        c_rows = _fetch_all_group_rows(
+            self.db,
+            "collections",
+            "id, amount_paid, payment_status",
+            lambda q: q.eq("group_id", gid).eq("payment_status", "Paid"),
+        )
+        total_collected = sum(
+            (Decimal(str(r.get("amount_paid") or "0.00")) for r in c_rows if r.get("payment_status") in (None, "Paid")),
+            Decimal("0.00"),
+        )
+        overrides = load_overrides(self.db)
+        self._enrich_dynamic_fields(group, total_collected=total_collected, overrides=overrides)
         return group
 
     def create_group(self, data: GroupCreate) -> dict:
@@ -675,9 +759,15 @@ class GroupService:
                     member_id,
                 )
 
-    def _enrich_dynamic_fields(self, group: dict, member_count: Optional[int] = None) -> None:
+    def _enrich_dynamic_fields(
+        self,
+        group: dict,
+        member_count: Optional[int] = None,
+        total_collected: Optional[Decimal] = None,
+        overrides: Optional[dict[str, Decimal]] = None,
+    ) -> None:
         """
-        Calculates dynamic values (member_count, total_group_amount).
+        Calculates dynamic values (member_count, total_group_amount, total_collected).
         Per BR-004: Total Group Amount = Scheme loan amount × active member count.
         NEVER stored in DB table.
         """
@@ -685,23 +775,27 @@ class GroupService:
             group["member_count"] = member_count
         elif "id" in group and group["id"]:
             try:
-                member_res = (
-                    self.db.table("members")
-                    .select("id")
-                    .eq("group_id", str(group["id"]))
-                    .eq("status", "Active")
-                    .execute()
+                m_rows = _fetch_all_group_rows(
+                    self.db,
+                    "members",
+                    "id",
+                    lambda q: q.eq("group_id", str(group["id"])).eq("status", "Active"),
                 )
-                group["member_count"] = len(member_res.data) if member_res.data else 0
+                group["member_count"] = len(m_rows)
             except Exception as e:
                 logger.error(
                     "Failed to query active members for group %s: %s",
                     group.get("id"),
                     e,
                 )
-                group["member_count"] = group.get("member_count", 0) or 0
+                raise HTTPException(status_code=500, detail=f"Database error loading active member count: {e}")
         else:
             group["member_count"] = group.get("member_count", 0) or 0
+
+        if total_collected is not None:
+            group["total_collected"] = total_collected
+        elif "total_collected" not in group:
+            group["total_collected"] = Decimal("0.00")
 
         member_cnt = group["member_count"]
 
@@ -723,7 +817,262 @@ class GroupService:
         else:
             group["owner_investment_amount"] = Decimal(str(group["owner_investment_amount"]))
 
-        group["weekly_installment"] = get_effective_weekly_installment(group, scheme, self.db)
+        group["weekly_installment"] = get_effective_weekly_installment(group, scheme, self.db, overrides=overrides)
+        if scheme:
+            sched = calculate_repayment_schedule(
+                scheme=scheme,
+                group=group,
+                total_paid_amount=Decimal("0.00"),
+                paid_installment_count=0,
+                db=self.db,
+                overrides=overrides,
+            )
+            group["scheme_weekly_installment"] = sched.scheme_weekly_installment
+            group["contractual_repayment"] = sched.contractual_repayment
+            group["scheduled_total_weeks"] = sched.scheduled_total_weeks
+            group["final_installment_amount"] = sched.final_installment_amount
+        else:
+            group["scheme_weekly_installment"] = get_scheme_weekly_installment(scheme, group)
+
+
+def _fetch_all_group_rows(db: Client, table_name: str, select: str, apply_filters) -> list[dict]:
+    """Deterministic paginated read helper to avoid PostgREST 1,000-row truncation."""
+    rows: list[dict] = []
+    page_size = 1000
+    offset = 0
+    while True:
+        query = apply_filters(db.table(table_name).select(select))
+        res = query.order("id", desc=False).range(offset, offset + page_size - 1).execute()
+        page = res.data or []
+        if not isinstance(page, list):
+            break
+        rows.extend(page)
+        if len(page) < page_size:
+            break
+        offset += page_size
+    return rows
+
+
+def sync_group_completion_status(db: Client, group_id: Optional[str | UUID]) -> dict:
+    """
+    Single authoritative Requirement 5 group lifecycle synchronizer.
+
+    Rules:
+    - Strictly preserves intentional Draft, Closed, and Renewed group statuses.
+    - Never auto-completes empty groups (0 members or 0 loan cycles).
+    - Uses R6 contractual repayment (scheme.weekly_installment × scheme.total_weeks)
+      minus actual Paid collections — NEVER week counts or override installments.
+    - Inspects ALL loan cycles belonging to the group OR its members, so an older
+      unpaid historical cycle is NEVER silently ignored when a newer cycle exists.
+    - A Closed member/cycle status alone NEVER disregards unpaid money; genuine
+      early closure with ₹0.00 remaining contractual balance counts as settled.
+    - Missing cycles, missing scheme config, or ambiguous statuses prevent
+      automatic completion and are returned/logged in `flagged_issues`.
+    - Active -> Completed ONLY when every relevant obligation has ₹0.00 remaining.
+    - Completed -> Active if a payment reversal reopens any obligation (> ₹0.00).
+
+    Note: In multi-worker production deployments, Python callers alone cannot
+    provide cross-process atomicity. Draft Migration 009 mirrors this exact
+    check inside `close_loan_early_atomic` under PostgreSQL row locks.
+    """
+    gid = str(group_id) if group_id else ""
+    result = {
+        "group_id": gid,
+        "previous_status": None,
+        "new_status": None,
+        "changed": False,
+        "flagged_issues": [],
+    }
+    if not gid:
+        return result
+
+    try:
+        g_res = (
+            db.table("groups")
+            .select("id, group_code, status, weekly_installment, scheme_id, scheme:schemes(id, loan_amount, weekly_installment, total_weeks)")
+            .eq("id", gid)
+            .execute()
+        )
+        g_rows = g_res.data if isinstance(getattr(g_res, "data", None), list) else []
+        if not g_rows or not isinstance(g_rows[0], dict):
+            return result
+        group = g_rows[0]
+        current_status = group.get("status")
+        result["previous_status"] = current_status
+        result["new_status"] = current_status
+
+        # Preserve intentional Draft, Closed, and Renewed statuses strictly.
+        if current_status not in ("Active", "Completed"):
+            return result
+
+        # Fetch all members belonging to this group
+        m_res = (
+            db.table("members")
+            .select("id, member_code, status, group_id")
+            .eq("group_id", gid)
+            .execute()
+        )
+        members = m_res.data if isinstance(getattr(m_res, "data", None), list) else []
+        if not members:
+            if current_status == "Active":
+                result["flagged_issues"].append("empty_group")
+            return result
+
+        member_ids = [str(m["id"]) for m in members if m.get("id") is not None]
+        # Wait: keep full set for identifying truly ambiguous strings, while requiring
+        # terminal statuses ('Completed', 'Closed') for Active -> Completed transitions.
+        terminal_statuses = {"Completed", "Closed"}
+        allowed_member_statuses = {"Active", "Completed", "Closed"}
+        allowed_cycle_statuses = {"Active", "Completed", "Closed"}
+        non_terminal_members: list[str] = []
+
+        for m in members:
+            m_status = m.get("status")
+            if m_status not in allowed_member_statuses:
+                result["flagged_issues"].append(f"ambiguous_member_status:{m.get('id')}:{m_status}")
+            elif m_status not in terminal_statuses:
+                non_terminal_members.append(str(m.get("id") or ""))
+
+        # Fetch ALL loan cycles linked to this group OR to any member in this group
+        # (ensures older unpaid historical cycles and renewals are NEVER ignored).
+        c_by_grp_res = (
+            db.table("loan_cycles")
+            .select("id, member_id, group_id, scheme_id, cycle_number, status, scheme:schemes(id, loan_amount, weekly_installment, total_weeks)")
+            .eq("group_id", gid)
+            .execute()
+        )
+        c_by_grp = c_by_grp_res.data if isinstance(getattr(c_by_grp_res, "data", None), list) else []
+
+        c_by_mem: list[dict] = []
+        if member_ids:
+            c_by_mem_res = (
+                db.table("loan_cycles")
+                .select("id, member_id, group_id, scheme_id, cycle_number, status, scheme:schemes(id, loan_amount, weekly_installment, total_weeks)")
+                .in_("member_id", member_ids)
+                .execute()
+            )
+            c_by_mem = c_by_mem_res.data if isinstance(getattr(c_by_mem_res, "data", None), list) else []
+
+        cycles_map: dict[str, dict] = {}
+        for c in c_by_grp + c_by_mem:
+            if isinstance(c, dict) and c.get("id") is not None:
+                cycles_map[str(c["id"])] = c
+        all_cycles = list(cycles_map.values())
+
+        if not all_cycles:
+            if current_status == "Active":
+                result["flagged_issues"].append("no_loan_cycles")
+            return result
+
+        cycled_member_ids = {str(c.get("member_id") or "") for c in all_cycles}
+        for mid in member_ids:
+            if mid not in cycled_member_ids:
+                result["flagged_issues"].append(f"missing_loan_cycle:{mid}")
+
+        member_status_map = {str(m["id"]): m.get("status") for m in members if m.get("id") is not None}
+
+        # Fetch ALL Paid collections for all relevant cycles (paginated)
+        cycle_ids = list(cycles_map.keys())
+        paid_rows = _fetch_all_group_rows(
+            db,
+            "collections",
+            "id, loan_cycle_id, amount_paid, week_number, payment_status",
+            lambda q: q.in_("loan_cycle_id", cycle_ids).eq("payment_status", "Paid"),
+        )
+        paid_by_cycle: dict[str, tuple[Decimal, int, list[int]]] = {}
+        for row in paid_rows:
+            if row.get("payment_status") is not None and row.get("payment_status") != "Paid":
+                continue
+            cid = str(row.get("loan_cycle_id") or "")
+            if cid not in cycles_map:
+                continue
+            prev_amt, prev_cnt, prev_wks = paid_by_cycle.get(cid, (Decimal("0.00"), 0, []))
+            amt = Decimal(str(row.get("amount_paid") or "0.00"))
+            wks = list(prev_wks)
+            if row.get("week_number") is not None:
+                wks.append(int(row["week_number"]))
+            paid_by_cycle[cid] = (prev_amt + amt, prev_cnt + 1, wks)
+
+        owing_cycles: list[str] = []
+        non_terminal_cycles: list[str] = []
+        for cid, cycle in cycles_map.items():
+            c_status = cycle.get("status")
+            if c_status not in allowed_cycle_statuses:
+                result["flagged_issues"].append(f"ambiguous_cycle_status:{cid}:{c_status}")
+                continue
+            if c_status not in terminal_statuses:
+                non_terminal_cycles.append(cid)
+            c_scheme = cycle.get("scheme") or group.get("scheme")
+            if not c_scheme or not c_scheme.get("total_weeks") or not c_scheme.get("weekly_installment"):
+                result["flagged_issues"].append(f"missing_scheme:{cid}")
+                continue
+
+            tot_paid, paid_cnt, wk_nums = paid_by_cycle.get(cid, (Decimal("0.00"), 0, []))
+            sched = calculate_repayment_schedule(
+                scheme=c_scheme,
+                group=group,
+                total_paid_amount=tot_paid,
+                paid_installment_count=paid_cnt,
+                existing_week_numbers=wk_nums,
+                db=db,
+            )
+            if sched.remaining_amount > Decimal("0.00"):
+                owing_cycles.append(cid)
+                m_stat = member_status_map.get(str(cycle.get("member_id") or ""))
+                if m_stat == "Closed" or c_status == "Closed":
+                    result["flagged_issues"].append(
+                        f"closed_with_unpaid_balance:{cid}:{sched.remaining_amount}"
+                    )
+
+        target_status = current_status
+        if (
+            current_status == "Active"
+            and not result["flagged_issues"]
+            and not owing_cycles
+            and not non_terminal_members
+            and not non_terminal_cycles
+        ):
+            target_status = "Completed"
+        elif current_status == "Active" and not owing_cycles and (non_terminal_members or non_terminal_cycles):
+            # Matches Migration 009: never auto-complete while any member or cycle remains Active
+            for mid in non_terminal_members:
+                result["flagged_issues"].append(f"active_member_not_completed:{mid}")
+            for cid in non_terminal_cycles:
+                result["flagged_issues"].append(f"active_cycle_not_completed:{cid}")
+        elif current_status == "Completed" and owing_cycles:
+            target_status = "Active"
+
+        if target_status != current_status:
+            upd_res = (
+                db.table("groups")
+                .update({"status": target_status})
+                .eq("id", gid)
+                .eq("status", current_status)
+                .execute()
+            )
+            if getattr(upd_res, "data", None):
+                result["new_status"] = target_status
+                result["changed"] = True
+                invalidate_dashboard_cache()
+                logger.info(
+                    "Group lifecycle auto-sync: group=%s %s -> %s (cycles=%d, owing=%d)",
+                    group.get("group_code") or gid,
+                    current_status,
+                    target_status,
+                    len(all_cycles),
+                    len(owing_cycles),
+                )
+        elif result["flagged_issues"]:
+            logger.warning(
+                "Group %s kept in '%s' due to lifecycle flags: %s",
+                group.get("group_code") or gid,
+                current_status,
+                ", ".join(result["flagged_issues"]),
+            )
+    except Exception as e:
+        logger.warning("Failed to sync group completion status for group %s: %s", gid, e)
+
+    return result
 
 
 def get_group_service(db: Client) -> GroupService:

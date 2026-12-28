@@ -4,6 +4,7 @@ import type {
   Investment,
   InvestmentCreate,
   InvestmentSummary,
+  ProfitAuditResponse,
   ProfitSummary,
   WeeklyFinancialBreakdown,
 } from '../types';
@@ -35,6 +36,19 @@ export const profitApi = {
 
   createInvestment: async (payload: InvestmentCreate): Promise<Investment> => {
     const { data } = await httpClient.post<ApiResponse<Investment>>('/investments', payload);
+    return data.data;
+  },
+
+  getAudit: async (params?: {
+    from_date?: string;
+    to_date?: string;
+  }): Promise<ProfitAuditResponse> => {
+    const query: Record<string, string> = {};
+    if (params?.from_date) query.from_date = params.from_date;
+    if (params?.to_date) query.to_date = params.to_date;
+    const { data } = await httpClient.get<ApiResponse<ProfitAuditResponse>>('/profit/audit', {
+      params: Object.keys(query).length > 0 ? query : undefined,
+    });
     return data.data;
   },
 };

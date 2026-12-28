@@ -45,6 +45,23 @@ def get_dashboard(
     )
 
 
+@router.get("/disbursements", response_model=SuccessResponse)
+def get_dashboard_disbursements(
+    service: DashboardService = Depends(get_service),
+):
+    """
+    Returns itemized loan disbursements matching the CashDrawer
+    'New Loans Disbursed' deduction exactly (respecting the opening cash
+    checkpoint date and excluded pre-counted loan transaction IDs).
+    Returns minimal authorized audit fields only (no phone/address/ID proof).
+    """
+    details = service.get_disbursement_details()
+    return SuccessResponse(
+        data=details,
+        message="Disbursement audit details retrieved successfully.",
+    )
+
+
 @router.get("/migration-status", response_model=SuccessResponse)
 def get_migration_status(
     service: DashboardService = Depends(get_service),

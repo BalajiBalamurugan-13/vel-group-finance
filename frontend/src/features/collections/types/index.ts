@@ -113,6 +113,10 @@ export interface EligibleMemberPreview {
   group_name: string;
   location?: string | null;
   weekly_installment: number | string;
+  next_installment_amount?: number | string | null;
+  remaining_amount?: number | string | null;
+  is_final_installment?: boolean;
+  next_week_number?: number | null;
 }
 
 export interface RecordWeekPreviewResponse {

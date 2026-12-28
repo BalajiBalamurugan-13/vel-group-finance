@@ -1,59 +1,120 @@
 /**
- * VEL Finance — Desktop Header Component
+ * VEL Finance — Desktop Header Component (Cobalt)
  * ─────────────────────────────────────────────────────────────────────────────
- * Top header bar for the desktop layout.
- * Contains: search placeholder (Ctrl+K hint), notification icon slot.
+ * Clean white topbar: dynamic route breadcrumb, EN/தமிழ் switch, and account menu.
  */
-import { Search, Bell } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { LogOut, Settings, User } from 'lucide-react';
 import { LanguageToggle } from '@/components/common/LanguageToggle';
+import { ROUTES } from '@/constants';
+import { useAuth } from '@/features/auth';
+import { useLanguage } from '@/i18n';
 
 export function Header() {
+  const { user, logout } = useAuth();
+  const { t, language } = useLanguage();
+  const { pathname } = useLocation();
+  const navigate = useNavigate();
+  const isTa = language === 'ta';
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  const routeLabelMap: Record<string, string> = {
+    [ROUTES.DASHBOARD]: t('nav.dashboard'),
+    [ROUTES.COLLECTIONS]: t('nav.collections'),
+    [ROUTES.GROUPS]: t('nav.groups'),
+    [ROUTES.MEMBERS]: t('nav.members'),
+    [ROUTES.COLLECTION_SHEET]: t('nav.collectionSheet'),
+    [ROUTES.PLACES]: t('nav.places'),
+    [ROUTES.PROFIT]: t('nav.profit'),
+    [ROUTES.LOAN_RISK]: t('nav.loanRisk'),
+    [ROUTES.SCHEMES]: t('nav.schemes'),
+    [ROUTES.SETTINGS]: t('nav.settings'),
+  };
+
+  const currentLabel = routeLabelMap[pathname] || t('nav.dashboard');
+  const initials = (user?.email?.slice(0, 2) || 'VF').toUpperCase();
+
   return (
     <header
-      className="h-16 flex-shrink-0 flex items-center justify-between px-6 bg-surface border-b border-border"
+      className="h-16 flex-shrink-0 flex items-center justify-between px-8 bg-surface border-b border-border"
       role="banner"
     >
-      {/* ── Search (Ctrl+K — Future Global Search) ────────────────────── */}
-      <div className="flex-1 max-w-md">
-        <button
-          className="w-full flex items-center gap-3 px-3 py-2 rounded-lg border border-border bg-secondary-50 text-secondary-400 hover:bg-secondary-100 hover:border-border-strong transition-colors duration-fast min-h-[40px] text-sm"
-          aria-label="Open global search"
-          title="Search (Ctrl+K)"
-        >
-          <Search className="w-4 h-4 flex-shrink-0" aria-hidden="true" />
-          <span className="flex-1 text-left">Search...</span>
-          <kbd
-            className="hidden sm:flex items-center gap-1 px-1.5 py-0.5 text-xs font-mono bg-secondary-200 text-secondary-500 rounded border border-border"
-            aria-label="Keyboard shortcut: Control K"
-          >
-            <span>⌘</span>
-            <span>K</span>
-          </kbd>
-        </button>
+      {/* Breadcrumb */}
+      <div className="text-[13px] font-medium text-secondary-500 truncate">
+        <span>{isTa ? 'பணியிடம்' : 'Workspace'}</span>
+        <span className="mx-2 text-secondary-300">/</span>
+        <strong className="font-semibold text-secondary-900">{currentLabel}</strong>
       </div>
 
-      {/* ── Right Actions ─────────────────────────────────────────────── */}
-      <div className="flex items-center gap-3 ml-4">
-        {/* Language Toggle */}
-        <LanguageToggle />
+      {/* Right Actions */}
+      <div className="flex items-center gap-3 ml-4 flex-shrink-0">
+        <LanguageToggle showIcon={false} />
 
-        {/* Notifications — Placeholder for future implementation */}
-        <button
-          className="relative p-2 rounded-lg text-secondary-500 hover:bg-secondary-100 hover:text-secondary-700 transition-colors duration-fast min-h-[44px] min-w-[44px] flex items-center justify-center"
-          aria-label="Notifications (coming soon)"
-          title="Notifications"
-        >
-          <Bell className="w-5 h-5" aria-hidden="true" />
-        </button>
+        <div className="relative" ref={menuRef}>
+          <button
+            type="button"
+            onClick={() => setMenuOpen((prev) => !prev)}
+            className="flex items-center justify-center w-9 h-9 rounded-full bg-primary-700 text-white hover:bg-primary-800 font-semibold text-xs min-h-[44px] min-w-[44px] transition-colors"
+            aria-label={isTa ? 'பயனர் மெனு' : 'Account menu'}
+            aria-expanded={menuOpen}
+            title={user?.email || 'Account'}
+          >
+            {initials}
+          </button>
 
-        {/* User Avatar — Placeholder for future auth */}
-        <button
-          className="flex items-center justify-center w-9 h-9 rounded-full bg-primary-100 text-primary-700 font-semibold text-sm min-h-[44px] min-w-[44px]"
-          aria-label="User menu (coming soon)"
-          title="User menu"
-        >
-          VF
-        </button>
+          {menuOpen && (
+            <div
+              role="menu"
+              className="absolute right-0 mt-2 w-60 rounded-xl bg-surface border border-border shadow-lg p-2 z-50"
+            >
+              <div className="px-3 py-2 border-b border-border flex items-center gap-2">
+                <User className="h-4 w-4 text-primary-600 flex-shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-[11px] font-semibold text-secondary-900">
+                    {isTa ? 'குடும்பக் கணக்கு' : 'Family account'}
+                  </p>
+                  <p className="text-[11px] text-secondary-500 truncate">{user?.email}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  navigate(ROUTES.SETTINGS);
+                }}
+                className="w-full mt-1 flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium text-secondary-700 hover:bg-secondary-50 transition-colors"
+              >
+                <Settings className="h-4 w-4 text-secondary-500" />
+                <span>{t('nav.settings')}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  void logout();
+                }}
+                className="w-full mt-0.5 flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold text-error-700 hover:bg-error-50 transition-colors"
+              >
+                <LogOut className="h-4 w-4" />
+                <span>{isTa ? 'வெளியேறு' : 'Sign Out'}</span>
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     </header>
   );

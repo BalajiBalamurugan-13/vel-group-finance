@@ -1,8 +1,8 @@
 /**
  * VEL Finance — Expense Drawer Component
  * ======================================
- * Right-sliding slide-over drawer displaying business expenses.
- * Matches the UX & aesthetics of ExpenseDrawer in Vel Finance DL.
+ * Right-sliding slide-over drawer displaying operating expenses and
+ * Lender Repayment cash withdrawals using uncapped server-side summary totals.
  */
 import { useState, useMemo } from 'react';
 import { createPortal } from 'react-dom';
@@ -18,9 +18,9 @@ import {
 import { Button } from '@/components/ui/Button';
 import { formatCurrency } from '@/utils/format';
 import { useLanguage } from '@/i18n';
-import { useExpenses, useDeleteExpense } from '../hooks/useExpenses';
+import { useExpenseSummary, useDeleteExpense } from '../hooks/useExpenses';
 import { AddExpenseModal } from './AddExpenseModal';
-import type { Expense } from '../types';
+import { isLenderRepaymentCategory, type Expense } from '../types';
 
 interface ExpenseDrawerProps {
   open: boolean;
@@ -29,21 +29,21 @@ interface ExpenseDrawerProps {
 }
 
 export function ExpenseDrawer({ open, onClose, onExpenseAdded }: ExpenseDrawerProps) {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const [search, setSearch] = useState('');
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const { data: expenses = [], isLoading } = useExpenses();
+  const { data: summary, isLoading } = useExpenseSummary(undefined, { enabled: open });
   const { mutateAsync: deleteExpense } = useDeleteExpense();
 
-  const totalExpense = useMemo(() => {
-    return (expenses || []).reduce(
-      (sum, item) => sum + Number(item.amount || 0),
-      0
-    );
-  }, [expenses]);
+  const expenses = useMemo(() => summary?.expenses ?? [], [summary?.expenses]);
+  const totalExpense = Number(summary?.total_expense ?? 0);
+  const operatingTotal = Number(summary?.operating_expense_total ?? 0);
+  const lenderRepaymentTotal = Number(summary?.lender_repayment_total ?? 0);
+  const todayOperating = Number(summary?.today_operating_expense ?? 0);
+  const totalCount = summary?.count ?? expenses.length;
 
   const filteredExpenses = useMemo(() => {
     const q = search.toLowerCase().trim();
@@ -57,14 +57,14 @@ export function ExpenseDrawer({ open, onClose, onExpenseAdded }: ExpenseDrawerPr
   }, [expenses, search]);
 
   const handleDelete = async (id: string) => {
-    if (!window.confirm('Delete this expense? The amount will be refunded to Available Cash.')) {
+    if (!window.confirm('Delete this entry? The amount will be restored to Available Cash.')) {
       return;
     }
     try {
       setDeletingId(id);
       await deleteExpense(id);
     } catch {
-      // Handled
+      // Handled by mutation
     } finally {
       setDeletingId(null);
     }
@@ -93,7 +93,7 @@ export function ExpenseDrawer({ open, onClose, onExpenseAdded }: ExpenseDrawerPr
                 {t('expenses.title') || 'Business Expenses'}
               </h2>
               <p className="text-xs text-secondary-500 mt-0.5">
-                {expenses.length} {t('expenses.items') || 'records'} • {formatCurrency(totalExpense)}
+                {totalCount} {t('expenses.items') || 'records'} • {formatCurrency(totalExpense)}
               </p>
             </div>
           </div>
@@ -108,24 +108,53 @@ export function ExpenseDrawer({ open, onClose, onExpenseAdded }: ExpenseDrawerPr
 
         {/* Total Metric Card & Add Button */}
         <div className="p-4 bg-secondary-50/70 border-b border-border space-y-3 flex-shrink-0">
-          <div className="flex items-center justify-between bg-surface rounded-xl p-3.5 border border-border shadow-2xs">
-            <div>
-              <span className="text-[11px] font-semibold text-secondary-500 uppercase tracking-wider">
-                {t('expenses.totalExpenses') || 'Total Expenses'}
-              </span>
-              <div className="text-2xl font-bold font-mono text-error-600 mt-0.5">
-                {formatCurrency(totalExpense)}
+          <div className="bg-surface rounded-xl p-3.5 border border-border shadow-2xs space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div>
+                <span className="text-[11px] font-semibold text-secondary-500 uppercase tracking-wider">
+                  {t('expenses.totalExpenses') || 'Total Outflows'}
+                </span>
+                <div className="text-2xl font-bold font-mono text-error-600 mt-0.5">
+                  {formatCurrency(totalExpense)}
+                </div>
+              </div>
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => setIsAddModalOpen(true)}
+                className="bg-error-600 hover:bg-error-700 text-white shadow-xs"
+                leftIcon={<Plus className="h-4 w-4" />}
+              >
+                {t('expenses.addExpense') || 'Add Expense'}
+              </Button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 pt-2 border-t border-border text-[11px]">
+              <div>
+                <span className="text-secondary-500 block">
+                  {language === 'ta' ? 'இன்று' : "Today's Op."}
+                </span>
+                <span className="font-bold font-mono text-error-600">
+                  {formatCurrency(todayOperating)}
+                </span>
+              </div>
+              <div>
+                <span className="text-secondary-500 block">
+                  {language === 'ta' ? 'வணிகச் செலவு' : 'All Operating'}
+                </span>
+                <span className="font-bold font-mono text-secondary-900">
+                  {formatCurrency(operatingTotal)}
+                </span>
+              </div>
+              <div>
+                <span className="text-secondary-500 block">
+                  {language === 'ta' ? 'கடன் மீள்' : 'Lender Repay'}
+                </span>
+                <span className="font-bold font-mono text-amber-800">
+                  {formatCurrency(lenderRepaymentTotal)}
+                </span>
               </div>
             </div>
-            <Button
-              size="sm"
-              variant="primary"
-              onClick={() => setIsAddModalOpen(true)}
-              className="bg-error-600 hover:bg-error-700 text-white shadow-xs"
-              leftIcon={<Plus className="h-4 w-4" />}
-            >
-              {t('expenses.addExpense') || 'Add Expense'}
-            </Button>
           </div>
 
           {/* Search bar */}
@@ -156,65 +185,75 @@ export function ExpenseDrawer({ open, onClose, onExpenseAdded }: ExpenseDrawerPr
               <p className="text-xs text-secondary-400 mt-1 max-w-xs mx-auto">
                 {search
                   ? 'No expenses matched your search term.'
-                  : 'Add office, travel, printing, or daily expenses here to deduct from Available Cash.'}
+                  : 'Add office, travel, printing expenses or Lender Repayments here to deduct from Available Cash.'}
               </p>
             </div>
           ) : (
-            filteredExpenses.map((exp: Expense) => (
-              <div
-                key={exp.id}
-                className="bg-surface border border-border rounded-xl p-3 shadow-2xs hover:border-error-200 transition-all flex items-center justify-between gap-3"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <p className="text-xs font-semibold text-secondary-900 truncate">
-                      {exp.note}
-                    </p>
-                    {exp.category && exp.category !== 'General' && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-secondary-100 text-secondary-600 font-medium flex-shrink-0">
-                        {exp.category}
-                      </span>
-                    )}
+            filteredExpenses.map((exp: Expense) => {
+              const isLender = isLenderRepaymentCategory(exp.category);
+              return (
+                <div
+                  key={exp.id}
+                  className="bg-surface border border-border rounded-xl p-3 shadow-2xs hover:border-error-200 transition-all flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <p className="text-xs font-semibold text-secondary-900 truncate">
+                        {exp.note}
+                      </p>
+                      {isLender ? (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200 font-semibold flex-shrink-0">
+                          {language === 'ta' ? 'கடன் மீள்செலுத்தல்' : 'Lender Repayment'}
+                        </span>
+                      ) : (
+                        exp.category &&
+                        exp.category !== 'General' && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-secondary-100 text-secondary-600 font-medium flex-shrink-0">
+                            {exp.category}
+                          </span>
+                        )
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[11px] text-secondary-400 mt-1">
+                      <Calendar className="h-3 w-3" />
+                      <span>{exp.date}</span>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5 text-[11px] text-secondary-400 mt-1">
-                    <Calendar className="h-3 w-3" />
-                    <span>{exp.date}</span>
-                  </div>
-                </div>
 
-                <div className="flex items-center gap-2 flex-shrink-0">
-                  <span className="text-sm font-bold font-mono text-error-600">
-                    -{formatCurrency(Number(exp.amount))}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setEditingExpense(exp)}
-                    className="p-1 text-secondary-400 hover:text-primary-600 rounded transition-colors"
-                    title="Edit expense"
-                    aria-label="Edit expense"
-                  >
-                    <Pencil className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDelete(exp.id)}
-                    disabled={deletingId === exp.id}
-                    className="p-1 text-secondary-400 hover:text-error-600 rounded transition-colors"
-                    title="Delete expense"
-                    aria-label="Delete expense"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  <div className="flex items-center gap-2 flex-shrink-0">
+                    <span className="text-sm font-bold font-mono text-error-600">
+                      -{formatCurrency(Number(exp.amount))}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setEditingExpense(exp)}
+                      className="p-1 text-secondary-400 hover:text-primary-600 rounded transition-colors"
+                      title="Edit entry"
+                      aria-label="Edit entry"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDelete(exp.id)}
+                      disabled={deletingId === exp.id}
+                      className="p-1 text-secondary-400 hover:text-error-600 rounded transition-colors"
+                      title="Delete entry"
+                      aria-label="Delete entry"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
 
         {/* Footer info */}
         <div className="p-3 border-t border-border bg-surface text-center flex-shrink-0">
           <p className="text-[11px] text-secondary-500">
-            {t('expenses.footerInfo') || 'All expenses automatically reduce Dashboard Available Cash.'}
+            {t('expenses.footerInfo') || 'All expenses and lender repayments reduce Dashboard Available Cash.'}
           </p>
         </div>
       </div>

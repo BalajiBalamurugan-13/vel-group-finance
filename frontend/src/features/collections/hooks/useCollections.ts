@@ -65,27 +65,30 @@ export function useRecordCollection() {
     onSuccess: async (_, variables) => {
       // Optimistically update repayment progress in all members queries
       if (variables?.member_id) {
-        queryClient.setQueriesData({ queryKey: ['members'] }, (oldData: any) => {
-          if (!oldData) return oldData;
-          if (Array.isArray(oldData)) {
-            return oldData.map((m: any) => {
-              if (m.id === variables.member_id) {
-                return {
-                  ...m,
-                  weeks_paid: Math.max(m.weeks_paid || 0, variables.week_number),
-                };
-              }
-              return m;
-            });
-          }
-          if (typeof oldData === 'object' && oldData.id === variables.member_id) {
-            return {
-              ...oldData,
-              weeks_paid: Math.max(oldData.weeks_paid || 0, variables.week_number),
-            };
-          }
-          return oldData;
-        });
+        queryClient.setQueriesData<Array<{ id: string; weeks_paid?: number }> | { id: string; weeks_paid?: number }>(
+          { queryKey: ['members'] },
+          (oldData) => {
+            if (!oldData) return oldData;
+            if (Array.isArray(oldData)) {
+              return oldData.map((m) => {
+                if (m.id === variables.member_id) {
+                  return {
+                    ...m,
+                    weeks_paid: Math.max(m.weeks_paid || 0, variables.week_number),
+                  };
+                }
+                return m;
+              });
+            }
+            if (typeof oldData === 'object' && oldData.id === variables.member_id) {
+              return {
+                ...oldData,
+                weeks_paid: Math.max(oldData.weeks_paid || 0, variables.week_number),
+              };
+            }
+            return oldData;
+          },
+        );
       }
 
       // Invalidate active collections, members, groups, and dashboard in background (non-blocking)
@@ -93,6 +96,8 @@ export function useRecordCollection() {
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
       queryClient.invalidateQueries({ queryKey: ['members'] });
       queryClient.invalidateQueries({ queryKey: ['groups'] });
+      queryClient.invalidateQueries({ queryKey: ['record-week-preview'] });
+      queryClient.invalidateQueries({ queryKey: ['loan-risk'] });
       queryClient.invalidateQueries({ queryKey: ['profit'] });
     },
   });
@@ -107,29 +112,32 @@ export function useRecordBulkCollections() {
       // Optimistically update repayment progress in all members queries immediately
       if (variables && Array.isArray(variables)) {
         const itemMap = new Map(variables.map((it) => [it.member_id, it.week_number]));
-        queryClient.setQueriesData({ queryKey: ['members'] }, (oldData: any) => {
-          if (!oldData) return oldData;
-          if (Array.isArray(oldData)) {
-            return oldData.map((m: any) => {
-              if (itemMap.has(m.id)) {
-                const recordedWeek = itemMap.get(m.id)!;
-                return {
-                  ...m,
-                  weeks_paid: Math.max(m.weeks_paid || 0, recordedWeek),
-                };
-              }
-              return m;
-            });
-          }
-          if (typeof oldData === 'object' && itemMap.has(oldData.id)) {
-            const recordedWeek = itemMap.get(oldData.id)!;
-            return {
-              ...oldData,
-              weeks_paid: Math.max(oldData.weeks_paid || 0, recordedWeek),
-            };
-          }
-          return oldData;
-        });
+        queryClient.setQueriesData<Array<{ id: string; weeks_paid?: number }> | { id: string; weeks_paid?: number }>(
+          { queryKey: ['members'] },
+          (oldData) => {
+            if (!oldData) return oldData;
+            if (Array.isArray(oldData)) {
+              return oldData.map((m) => {
+                if (itemMap.has(m.id)) {
+                  const recordedWeek = itemMap.get(m.id)!;
+                  return {
+                    ...m,
+                    weeks_paid: Math.max(m.weeks_paid || 0, recordedWeek),
+                  };
+                }
+                return m;
+              });
+            }
+            if (typeof oldData === 'object' && itemMap.has(oldData.id)) {
+              const recordedWeek = itemMap.get(oldData.id)!;
+              return {
+                ...oldData,
+                weeks_paid: Math.max(oldData.weeks_paid || 0, recordedWeek),
+              };
+            }
+            return oldData;
+          },
+        );
       }
 
       // Invalidate in background for fast modal completion (<500ms)
@@ -137,20 +145,26 @@ export function useRecordBulkCollections() {
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
       queryClient.invalidateQueries({ queryKey: ['members'] });
       queryClient.invalidateQueries({ queryKey: ['groups'] });
+      queryClient.invalidateQueries({ queryKey: ['record-week-preview'] });
+      queryClient.invalidateQueries({ queryKey: ['loan-risk'] });
       queryClient.invalidateQueries({ queryKey: ['profit'] });
     },
   });
 }
 
-export function useRecordWeekPreview(params?: {
-  payment_date?: string;
-  business_week?: number;
-  group_ids?: string[];
-}) {
+export function useRecordWeekPreview(
+  params?: {
+    payment_date?: string;
+    business_week?: number;
+    group_ids?: string[];
+  },
+  options?: { enabled?: boolean },
+) {
   return useQuery({
     queryKey: ['record-week-preview', params?.payment_date, params?.business_week, params?.group_ids],
     queryFn: () => collectionApi.previewRecordWeek(params),
     staleTime: 10 * 1000,
+    enabled: options?.enabled ?? true,
   });
 }
 
@@ -168,6 +182,7 @@ export function useRecordWholeWeek() {
       queryClient.invalidateQueries({ queryKey: ['members'] });
       queryClient.invalidateQueries({ queryKey: ['groups'] });
       queryClient.invalidateQueries({ queryKey: ['record-week-preview'] });
+      queryClient.invalidateQueries({ queryKey: ['loan-risk'] });
       queryClient.invalidateQueries({ queryKey: ['profit'] });
     },
   });
@@ -185,6 +200,8 @@ export function useUpdateCollection() {
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
       queryClient.invalidateQueries({ queryKey: ['members'] });
       queryClient.invalidateQueries({ queryKey: ['groups'] });
+      queryClient.invalidateQueries({ queryKey: ['record-week-preview'] });
+      queryClient.invalidateQueries({ queryKey: ['loan-risk'] });
       queryClient.invalidateQueries({ queryKey: ['profit'] });
     },
   });
@@ -200,6 +217,8 @@ export function useDeleteCollection() {
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
       queryClient.invalidateQueries({ queryKey: ['members'] });
       queryClient.invalidateQueries({ queryKey: ['groups'] });
+      queryClient.invalidateQueries({ queryKey: ['record-week-preview'] });
+      queryClient.invalidateQueries({ queryKey: ['loan-risk'] });
       queryClient.invalidateQueries({ queryKey: ['profit'] });
     },
   });

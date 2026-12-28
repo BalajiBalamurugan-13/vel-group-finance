@@ -6,4 +6,5 @@ export * from './components/InvestmentDetailsModal';
 export * from './components/InvestmentSummaryCards';
 export * from './components/BusinessGrowthCards';
 export * from './components/ContractualProfitCards';
+export * from './components/ProfitAuditModal';
 export * from './components/WeeklyFinancialTable';

@@ -26,15 +26,20 @@ function normalizeId(name: string): string {
 /** Global debounce timer to prevent drag-reorder rapid-fire network requests */
 let reorderDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
-export function usePlacesRoute() {
+export function usePlacesRoute(options?: { enabled?: boolean }) {
+  const isEnabled = options?.enabled ?? true;
   const queryClient = useQueryClient();
-  const { data: groups = [], isLoading: isGroupsLoading } = useGroups({ status: 'All' });
+  const { data: groups = [], isLoading: isGroupsLoading } = useGroups(
+    { status: 'All' },
+    { enabled: isEnabled },
+  );
 
   // 1. Fetch canonical places route from database (the ONLY authoritative source of truth)
   const { data: dbPlaces = [], isLoading: isDbPlacesLoading } = useQuery<PlaceRouteConfig[]>({
     queryKey: ['places-route'],
     queryFn: placesApi.getPlacesRoute,
     staleTime: 30 * 1000,
+    enabled: isEnabled,
   });
 
   // 2. Read offline localStorage fallback if available

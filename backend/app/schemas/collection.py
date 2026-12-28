@@ -154,6 +154,10 @@ class EligibleMemberPreview(BaseModel):
     group_name: str
     location: Optional[str] = None
     weekly_installment: Decimal
+    next_installment_amount: Optional[Decimal] = None
+    remaining_amount: Optional[Decimal] = None
+    is_final_installment: bool = False
+    next_week_number: Optional[int] = None
 
 
 class RecordWeekPreviewResponse(BaseModel):

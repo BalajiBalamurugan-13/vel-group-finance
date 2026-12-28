@@ -32,8 +32,8 @@ export function MemberFormModal({
   onSuccess,
 }: MemberFormModalProps) {
   const { language } = useLanguage();
-  const { data: groups = [], isLoading: isLoadingGroups } = useGroups();
-  const { places } = usePlacesRoute();
+  const { data: groups = [], isLoading: isLoadingGroups } = useGroups(undefined, { enabled: isOpen });
+  const { places } = usePlacesRoute({ enabled: isOpen });
   const { mutateAsync: createMember, isPending: isCreating } = useCreateMember();
   const [apiError, setApiError] = useState<string | null>(null);
 

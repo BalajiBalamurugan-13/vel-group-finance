@@ -28,7 +28,12 @@ export interface Group {
   remarks: string | null;
   member_count: number;
   total_group_amount: number;
+  total_collected?: number;
   weekly_installment?: number;
+  scheme_weekly_installment?: number;
+  contractual_repayment?: number;
+  scheduled_total_weeks?: number;
+  final_installment_amount?: number;
   scheme?: GroupSchemeSummary;
   created_at: string;
   updated_at: string;

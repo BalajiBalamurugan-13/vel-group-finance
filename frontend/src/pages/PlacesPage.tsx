@@ -129,21 +129,14 @@ export function PlacesPage() {
       )}
 
       {/* ── Page Header ──────────────────────────────────────────────────────── */}
-      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-6">
-        <div>
-          <div className="flex items-center gap-2">
-            <div className="p-2 rounded-lg bg-primary-50 text-primary-600">
-              <MapPin className="w-6 h-6" />
-            </div>
-            <div>
-              <h1 className="text-2xl font-bold text-secondary-900">
-                {t('places.title')}
-              </h1>
-              <p className="text-sm text-secondary-500">
-                {t('places.subtitle')}
-              </p>
-            </div>
+      <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 mb-5">
+        <div className="flex items-center gap-2.5">
+          <div className="p-2 rounded-[10px] bg-primary-50 border border-border text-primary-700">
+            <MapPin className="w-5 h-5" />
           </div>
+          <h1 className="text-[22px] sm:text-[26px] font-semibold tracking-tight text-secondary-900">
+            {t('places.title')}
+          </h1>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
@@ -152,7 +145,7 @@ export function PlacesPage() {
             size="sm"
             onClick={handleSaveOrder}
             isLoading={isSaving}
-            className="flex items-center gap-1.5 shadow-sm bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"
+            className="flex items-center gap-1.5"
           >
             <Save className="w-4 h-4" />
             <span>{language === 'ta' ? 'வரிசையை சேமி' : 'Save Order'}</span>

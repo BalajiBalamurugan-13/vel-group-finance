@@ -22,6 +22,7 @@ import { ReactQueryDevtools } from '@tanstack/react-query-devtools';
 import { queryClient } from '@/lib/queryClient';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { LanguageProvider } from '@/i18n';
+import { AuthProvider } from '@/features/auth';
 import { getEnvConfig } from '@/config/env';
 import { useBreakpoint } from '@/hooks';
 
@@ -59,9 +60,11 @@ export function Providers({ children }: ProvidersProps) {
     <ErrorBoundary>
       <QueryClientProvider client={queryClient}>
         <LanguageProvider>
-          {children}
-          {/* Dev-only, desktop-only — see DevtoolsWrapper comment above */}
-          {isDevelopment && <DevtoolsWrapper />}
+          <AuthProvider>
+            {children}
+            {/* Dev-only, desktop-only — see DevtoolsWrapper comment above */}
+            {isDevelopment && <DevtoolsWrapper />}
+          </AuthProvider>
         </LanguageProvider>
       </QueryClientProvider>
     </ErrorBoundary>

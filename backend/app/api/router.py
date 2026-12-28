@@ -27,9 +27,11 @@ Per docs/10_DEVELOPMENT_RULES.md:
     "REST naming conventions."
 """
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
+from app.core.auth import require_family_user
 from app.api.health import router as health_router
+from app.api.endpoints.auth import router as auth_router
 from app.api.endpoints.schemes import router as schemes_router
 from app.api.endpoints.groups import router as groups_router
 from app.api.endpoints.members import router as members_router
@@ -43,18 +45,22 @@ from app.api.endpoints.expenses import router as expenses_router
 
 api_router = APIRouter(prefix="/api/v1")
 
-# ── Active Routes ──────────────────────────────────────────────────────────────
+# ── Public Routes (Health + Auth) ───────────────────────────────────────────
 api_router.include_router(health_router)
-api_router.include_router(schemes_router, prefix="/schemes", tags=["Schemes"])
-api_router.include_router(groups_router, prefix="/groups", tags=["Groups"])
-api_router.include_router(members_router, prefix="/members", tags=["Members"])
-api_router.include_router(collections_router, prefix="/collections", tags=["Collections"])
-api_router.include_router(dashboard_router, prefix="/dashboard", tags=["Dashboard"])
-api_router.include_router(investments_router, prefix="/investments", tags=["Investments"])
-api_router.include_router(profit_router, prefix="/profit", tags=["Profit"])
-api_router.include_router(loan_risk_router, prefix="/loan-risk", tags=["Loan Risk"])
-api_router.include_router(settings_router, prefix="/settings", tags=["Settings"])
-api_router.include_router(expenses_router, prefix="/expenses", tags=["Expenses"])
+api_router.include_router(auth_router, prefix="/auth", tags=["Auth"])
+
+# ── Protected Routes (Approved Family Accounts Only) ─────────────────────────
+_protected = [Depends(require_family_user)]
+api_router.include_router(schemes_router, prefix="/schemes", tags=["Schemes"], dependencies=_protected)
+api_router.include_router(groups_router, prefix="/groups", tags=["Groups"], dependencies=_protected)
+api_router.include_router(members_router, prefix="/members", tags=["Members"], dependencies=_protected)
+api_router.include_router(collections_router, prefix="/collections", tags=["Collections"], dependencies=_protected)
+api_router.include_router(dashboard_router, prefix="/dashboard", tags=["Dashboard"], dependencies=_protected)
+api_router.include_router(investments_router, prefix="/investments", tags=["Investments"], dependencies=_protected)
+api_router.include_router(profit_router, prefix="/profit", tags=["Profit"], dependencies=_protected)
+api_router.include_router(loan_risk_router, prefix="/loan-risk", tags=["Loan Risk"], dependencies=_protected)
+api_router.include_router(settings_router, prefix="/settings", tags=["Settings"], dependencies=_protected)
+api_router.include_router(expenses_router, prefix="/expenses", tags=["Expenses"], dependencies=_protected)
 
 # ── Future Module Routes (add as each milestone is implemented) ────────────────
 

@@ -18,7 +18,30 @@ import axios, {
   type InternalAxiosRequestConfig,
 } from 'axios';
 import { getEnvConfig } from '@/config/env';
+import { authStorage, emitUnauthorizedEvent } from '@/features/auth/authStorage';
+import { authApi } from '@/features/auth/authApi';
 import type { ApiError } from '@/types';
+
+// Single-flight refresh promise so concurrent 401s share one refresh call
+let refreshPromise: Promise<string | null> | null = null;
+
+async function tryRefreshAccessToken(): Promise<string | null> {
+  const stored = authStorage.get();
+  if (!stored?.refresh_token) return null;
+  if (!refreshPromise) {
+    refreshPromise = authApi
+      .refresh(stored.refresh_token)
+      .then((newSession) => {
+        authStorage.set(newSession);
+        return newSession.access_token;
+      })
+      .catch(() => null)
+      .finally(() => {
+        refreshPromise = null;
+      });
+  }
+  return refreshPromise;
+}
 
 // ── Client Instance ───────────────────────────────────────────────────────────
 
@@ -37,15 +60,11 @@ export const httpClient = axios.create({
 
 httpClient.interceptors.request.use(
   (config: InternalAxiosRequestConfig) => {
-    /**
-     * Auth token attachment.
-     * Phase: Future — authentication is not implemented in the foundation.
-     * When auth is added, read the token from secure storage and attach here.
-     *
-     * Example (do NOT implement yet):
-     * const token = tokenStorage.get();
-     * if (token) config.headers.Authorization = `Bearer ${token}`;
-     */
+    const token = authStorage.getAccessToken();
+    if (token) {
+      config.headers = config.headers ?? {};
+      config.headers.Authorization = `Bearer ${token}`;
+    }
     return config;
   },
   (error: unknown) => Promise.reject(error),
@@ -55,7 +74,24 @@ httpClient.interceptors.request.use(
 
 httpClient.interceptors.response.use(
   (response: AxiosResponse) => response,
-  (error: AxiosError) => {
+  async (error: AxiosError) => {
+    const originalConfig = error.config as (InternalAxiosRequestConfig & { _retried?: boolean }) | undefined;
+    const status = error.response?.status;
+    const reqUrl = originalConfig?.url ?? '';
+    const isAuthRoute = reqUrl.includes('/auth/login') || reqUrl.includes('/auth/refresh');
+
+    if (status === 401 && originalConfig && !originalConfig._retried && !isAuthRoute) {
+      originalConfig._retried = true;
+      const newToken = await tryRefreshAccessToken();
+      if (newToken) {
+        originalConfig.headers = originalConfig.headers ?? {};
+        originalConfig.headers.Authorization = `Bearer ${newToken}`;
+        return httpClient(originalConfig);
+      }
+      authStorage.clear();
+      emitUnauthorizedEvent('Your session expired. Please sign in again.');
+    }
+
     const normalizedError = normalizeApiError(error);
     handleGlobalErrors(normalizedError);
     return Promise.reject(normalizedError);

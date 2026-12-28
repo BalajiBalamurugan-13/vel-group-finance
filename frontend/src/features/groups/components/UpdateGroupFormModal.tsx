@@ -309,9 +309,14 @@ export function UpdateGroupFormModal({
                 label={language === 'ta' ? 'வார தவணை (₹) *' : 'Weekly Installment (₹) *'}
                 placeholder="760"
                 helperText={
-                  language === 'ta'
-                    ? `திட்ட இயல்புநிலைக்கு பதிலாக (₹${group.scheme?.weekly_installment || 760}/வாரம்) இந்த குழு ₹1000/வாரம் செலுத்தினால் மாற்றவும்.`
-                    : `Change if this group pays ₹1000/wk or another amount instead of scheme default (₹${group.scheme?.weekly_installment || 760}/wk).`
+                  (() => {
+                    const schInst = Number(group.scheme?.weekly_installment || 760);
+                    const schWeeks = Number(group.scheme?.total_weeks || 18);
+                    const contractual = Number(group.contractual_repayment || schInst * schWeeks);
+                    return language === 'ta'
+                      ? `ஒப்பந்த தொகை மாறாது: ₹${contractual.toLocaleString('en-IN')} (${schInst} × ${schWeeks}). தவணை தொகையை மாற்றினால் மீதமுள்ள தொகையின் அடிப்படையில் வார எண்ணிக்கை கணக்கிடப்படும்.`
+                      : `Contractual total stays ₹${contractual.toLocaleString('en-IN')} (${schInst} × ${schWeeks}). Changing installment adjusts only future schedule and final payment.`;
+                  })()
                 }
                 {...register('weekly_installment', {
                   required: language === 'ta' ? 'வார தவணை தேவை' : 'Weekly installment is required',

@@ -201,7 +201,7 @@ export function EarlyCloseLoanModal({
                   {language === 'ta' ? 'கணக்கீடு பிழை' : 'Calculation Error'}
                 </p>
                 <p className="mt-1">
-                  {(quoteErrorObj as any)?.message ||
+                  {(quoteErrorObj as { message?: string } | null)?.message ||
                     (language === 'ta'
                       ? 'கடன் விவரங்களை மீட்டெடுக்க முடியவில்லை.'
                       : 'Unable to calculate settlement quote.')}
@@ -358,7 +358,7 @@ export function EarlyCloseLoanModal({
               variant="primary"
               disabled={!isEligible || isSubmitting || isLoadingQuote || !quote}
               onClick={handleConfirm}
-              className="bg-emerald-600 hover:bg-emerald-700 text-white min-w-[140px]"
+              className="min-w-[140px]"
             >
               {isSubmitting ? (
                 <>

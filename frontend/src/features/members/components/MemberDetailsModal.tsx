@@ -61,35 +61,64 @@ export function MemberDetailsModal({
   const immediateCollection = Number(member.immediate_collection || 0);
   const currentCycle = member.current_cycle;
 
-  // Calculate repayment progress from actual collection data
-  const paidCollections = memberCollections.filter(
-    (c) => c.member_id === member.id && c.payment_status === 'Paid',
-  );
+  // Calculate repayment progress scoped strictly to the member's current loan cycle
+  // (prevents completed Cycle 1 receipts from mixing into a renewed Cycle 2).
+  const paidCollections = memberCollections.filter((c) => {
+    if (c.payment_status !== 'Paid') return false;
+    if (currentCycle?.id) {
+      return c.loan_cycle_id === currentCycle.id;
+    }
+    return c.member_id === member.id;
+  });
   const totalWeeks = Number(
+    member.scheduled_total_weeks ||
     member.total_weeks ||
-    (member as any).group?.scheme?.total_weeks ||
-    18
+    0
+  );
+  const schemeTotalWeeks = Number(
+    member.total_weeks ||
+    0
+  );
+  const schemeWeeklyInst = Number(
+    member.scheme_weekly_installment ||
+    weeklyInstallment ||
+    0
+  );
+  const contractualRepayment = Number(
+    member.contractual_repayment || schemeWeeklyInst * schemeTotalWeeks
   );
   const isCompleted =
     member.status === 'Completed' ||
     Boolean(currentCycle && currentCycle.status === 'Completed');
-  const weeklyInst = Number(
-    member.weekly_installment ||
-    (member as any).group?.weekly_installment ||
-    (member as any).group?.scheme?.weekly_installment ||
-    760
-  );
-  const totalPaid = paidCollections.reduce(
+  const totalPaidFromList = paidCollections.reduce(
     (sum, c) => sum + Number(c.amount_paid || 0),
     0,
   );
-  const calcWeeksFromPayments =
-    weeklyInst > 0
-      ? Math.floor((totalPaid + 0.01) / weeklyInst)
-      : paidCollections.length;
-  const financialWeeks = Math.min(totalWeeks, calcWeeksFromPayments);
-  const weeksPaid = isCompleted ? Math.max(financialWeeks, totalWeeks) : financialWeeks;
-  const progressPct = totalWeeks > 0 ? Math.min((weeksPaid / totalWeeks) * 100, 100) : 0;
+  const totalPaid =
+    paidCollections.length > 0
+      ? totalPaidFromList
+      : Number(member.total_paid_amount || 0);
+  // Never divide totalPaid by the current override installment to infer historical weeks paid
+  const weeksPaid = paidCollections.length || (member.weeks_paid ?? 0);
+  const outstandingAmount =
+    paidCollections.length > 0 && contractualRepayment > 0
+      ? Math.max(0, contractualRepayment - totalPaid)
+      : Number(
+          member.outstanding_amount ??
+            (contractualRepayment > 0
+              ? Math.max(0, contractualRepayment - totalPaid)
+              : 0),
+        );
+  const canEarlyClose =
+    member.status === 'Active' && !isCompleted && outstandingAmount > 0;
+  const progressPct =
+    member.completion_percentage != null && paidCollections.length === 0
+      ? Math.min(Number(member.completion_percentage), 100)
+      : contractualRepayment > 0
+      ? Math.min((totalPaid / contractualRepayment) * 100, 100)
+      : isCompleted
+      ? 100
+      : 0;
 
   return createPortal(
     <div
@@ -181,7 +210,7 @@ export function MemberDetailsModal({
                 />
               </div>
               <div className="mt-1 flex items-center justify-between text-[11px] text-secondary-500">
-                {member.status === 'Active' && weeksPaid < totalWeeks ? (
+                {canEarlyClose ? (
                   <button
                     type="button"
                     onClick={() => setIsEarlyCloseModalOpen(true)}
@@ -419,7 +448,7 @@ export function MemberDetailsModal({
                 {language === 'ta' ? 'விவரங்களைத் திருத்து' : 'Edit Member'}
               </Button>
             )}
-            {member.status === 'Active' && weeksPaid < totalWeeks && (
+            {canEarlyClose && (
               <Button
                 variant="outline"
                 onClick={() => setIsEarlyCloseModalOpen(true)}

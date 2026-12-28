@@ -21,8 +21,8 @@ interface GroupFormModalProps {
 
 export function GroupFormModal({ isOpen, onClose, onSuccess }: GroupFormModalProps) {
   const { t, language } = useLanguage();
-  const { data: schemes = [], isLoading: isLoadingSchemes } = useSchemes();
-  const { data: existingLocations = [] } = useLocations();
+  const { data: schemes = [], isLoading: isLoadingSchemes } = useSchemes({ enabled: isOpen });
+  const { data: existingLocations = [] } = useLocations(isOpen);
   const { mutateAsync: createGroup, isPending: isCreating } = useCreateGroup();
   const [apiError, setApiError] = useState<string | null>(null);
   const [isActive, setIsActive] = useState<boolean>(true);
@@ -416,9 +416,23 @@ export function GroupFormModal({ isOpen, onClose, onSuccess }: GroupFormModalPro
                 label={language === 'ta' ? 'வார தவணை (₹) *' : 'Weekly Installment (₹) *'}
                 placeholder="760"
                 helperText={
-                  language === 'ta'
-                    ? `இயல்புநிலை ₹${selectedScheme.weekly_installment}/வாரம். முன்கூட்டியே முடிக்க உறுப்பினர்கள் ₹1000/வாரம் செலுத்தினால், இங்கே 1000 என உள்ளிடவும்.`
-                    : `Default is ₹${selectedScheme.weekly_installment}/wk. If members pay ₹1000/wk to close early, enter 1000 here.`
+                  (() => {
+                    const contractual = Number(selectedScheme.weekly_installment) * Number(selectedScheme.total_weeks);
+                    const eff = Number(watch('weekly_installment') || selectedScheme.weekly_installment);
+                    if (eff > 0 && eff !== Number(selectedScheme.weekly_installment)) {
+                      const fullCount = Math.floor(contractual / eff);
+                      const remainder = Math.round((contractual - fullCount * eff) * 100) / 100;
+                      const totalWks = fullCount + (remainder > 0 ? 1 : 0);
+                      const tailNote = remainder > 0 ? `${fullCount} × ₹${eff} + இறுதி ₹${remainder}` : `${fullCount} × ₹${eff}`;
+                      const tailNoteEn = remainder > 0 ? `${fullCount} × ₹${eff} + final ₹${remainder}` : `${fullCount} × ₹${eff}`;
+                      return language === 'ta'
+                        ? `ஒப்பந்த தொகை மாறாது: ₹${contractual.toLocaleString('en-IN')} (${tailNote} = ${totalWks} வாரங்கள்)`
+                        : `Contractual total stays ₹${contractual.toLocaleString('en-IN')} (${tailNoteEn} = ${totalWks} weeks)`;
+                    }
+                    return language === 'ta'
+                      ? `இயல்புநிலை ₹${selectedScheme.weekly_installment}/வாரம் (மொத்தம் ₹${contractual.toLocaleString('en-IN')}). வார தவணை மாற்றினால் ஒப்பந்த தொகை மாறாது.`
+                      : `Default ₹${selectedScheme.weekly_installment}/wk (total ₹${contractual.toLocaleString('en-IN')}). Changing weekly installment only changes the schedule, not total repayment.`;
+                  })()
                 }
                 {...register('weekly_installment', {
                   required: language === 'ta' ? 'வார தவணை தேவை' : 'Weekly installment is required',

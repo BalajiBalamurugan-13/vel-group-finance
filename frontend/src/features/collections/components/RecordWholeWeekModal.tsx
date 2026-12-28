@@ -89,9 +89,16 @@ export function RecordWholeWeekModal({
   // Per-member amount overrides: member_id -> amount string ('' = use default; '0' = skip)
   const [memberAmounts, setMemberAmounts] = useState<Record<string, string>>({});
 
-  // Fetch all active groups to allow day-based filtering and route ordering
-  const { data: allGroups = [] } = useGroups({ status: 'Active' });
-  const { places } = usePlacesRoute();
+  // Fetch all active groups that actually have active members to collect from (only when modal is open)
+  const { data: rawAllGroups = [] } = useGroups(
+    { status: 'Active' },
+    { enabled: isOpen },
+  );
+  const allGroups = useMemo(
+    () => rawAllGroups.filter((g) => g.status === 'Active' && (g.member_count ?? 0) > 0),
+    [rawAllGroups]
+  );
+  const { places } = usePlacesRoute({ enabled: isOpen });
 
   /** Groups that collect on a given day of week (0=Sun..6=Sat). */
   const groupsByDay = useMemo(() => {
@@ -137,12 +144,13 @@ export function RecordWholeWeekModal({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
-  // Live preview query based on selected date & filtered group IDs
+  // Live preview query based on selected date & filtered group IDs (lazy: only when modal is open)
   const {
     data: preview,
     isLoading: isPreviewLoading,
   } = useRecordWeekPreview(
-    isOpen ? { payment_date: selectedDate, group_ids: filteredGroupIds } : undefined
+    isOpen ? { payment_date: selectedDate, group_ids: filteredGroupIds } : undefined,
+    { enabled: isOpen },
   );
 
   const { mutateAsync: recordWholeWeek, isPending: isSubmitting } = useRecordWholeWeek();
@@ -222,8 +230,9 @@ export function RecordWholeWeekModal({
           paying++;
         }
       } else {
-        // No override — use standard installment
-        total += Number(m.weekly_installment);
+        // No override — use server next_installment_amount (caps final week to remaining balance)
+        const defaultAmt = Number(m.next_installment_amount ?? m.weekly_installment);
+        total += defaultAmt;
         paying++;
       }
     }
@@ -322,10 +331,12 @@ export function RecordWholeWeekModal({
     if (!preview?.groups?.length) return [];
     const groupInfoMap = new Map(allGroups.map((g) => [g.id, g]));
     return sortGroupsByRoute(
-      preview.groups.map((g) => ({
-        ...g,
-        group_code: groupInfoMap.get(g.group_id)?.group_code ?? null,
-      })),
+      preview.groups
+        .filter((g) => g.pending_members > 0 && Number(g.pending_amount) > 0)
+        .map((g) => ({
+          ...g,
+          group_code: groupInfoMap.get(g.group_id)?.group_code ?? null,
+        })),
       places
     );
   }, [preview?.groups, allGroups, places]);
@@ -762,7 +773,7 @@ export function RecordWholeWeekModal({
                             const val = parseFloat(raw);
                             return sum + (isNaN(val) || val <= 0 ? 0 : val);
                           }
-                          return sum + Number(m.weekly_installment);
+                          return sum + Number(m.next_installment_amount ?? m.weekly_installment);
                         }, 0);
 
                         return (
@@ -801,15 +812,19 @@ export function RecordWholeWeekModal({
                             <div className="divide-y divide-border">
                               {group.members.map((m: EligibleMemberPreview) => {
                                 const rawAmt = memberAmounts[m.member_id];
+                                const defaultDue = Number(m.next_installment_amount ?? m.weekly_installment);
+                                const remainingCap = m.remaining_amount != null ? Number(m.remaining_amount) : undefined;
                                 const displayAmt =
-                                  rawAmt !== undefined ? rawAmt : String(Number(m.weekly_installment));
+                                  rawAmt !== undefined ? rawAmt : String(defaultDue);
                                 const parsedAmt = parseFloat(displayAmt);
                                 const isZero = !isNaN(parsedAmt) && parsedAmt <= 0;
                                 const isOverridden = rawAmt !== undefined;
+                                const isExceedingRemaining =
+                                  remainingCap !== undefined && !isNaN(parsedAmt) && parsedAmt > remainingCap;
                                 const isPartial =
                                   !isNaN(parsedAmt) &&
                                   parsedAmt > 0 &&
-                                  parsedAmt < Number(m.weekly_installment);
+                                  parsedAmt < defaultDue;
 
                                 return (
                                   <div
@@ -838,6 +853,16 @@ export function RecordWholeWeekModal({
                                         >
                                           {m.member_name}
                                         </span>
+                                        {m.is_final_installment && !isZero && (
+                                          <span className="text-[10px] px-1 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">
+                                            final
+                                          </span>
+                                        )}
+                                        {isExceedingRemaining && (
+                                          <span className="text-[10px] text-error-700 font-semibold">
+                                            max ₹{remainingCap}
+                                          </span>
+                                        )}
                                         {isZero && (
                                           <span className="text-[10px] text-secondary-400 font-medium">
                                             skipped
@@ -884,7 +909,7 @@ export function RecordWholeWeekModal({
           )}
 
           {/* Collapsible Group Breakdown */}
-          {preview?.groups && preview.groups.length > 0 && (
+          {sortedGroupBreakdown.length > 0 && (
             <div className="rounded-xl border border-border overflow-hidden">
               <button
                 type="button"
@@ -894,7 +919,7 @@ export function RecordWholeWeekModal({
                 <div className="flex items-center gap-2">
                   <Layers className="w-4 h-4 text-secondary-500" />
                   <span className="text-xs font-semibold text-secondary-800">
-                    Group Breakdown ({preview.groups.length} Groups)
+                    Group Breakdown ({sortedGroupBreakdown.length} Groups)
                   </span>
                 </div>
                 <div className="flex items-center gap-1 text-xs text-secondary-500">
@@ -992,7 +1017,7 @@ export function RecordWholeWeekModal({
             onClick={handleConfirm}
             isLoading={isSubmitting}
             disabled={isPreviewLoading || (eligibleCount === 0) || (payingCount === 0 && eligibleCount > 0)}
-            className="min-h-[44px] flex-1 sm:flex-initial px-6 font-semibold shadow-md bg-emerald-600 hover:bg-emerald-700 text-white"
+            className="min-h-[44px] flex-1 sm:flex-initial px-6 font-semibold shadow-sm"
             leftIcon={<Zap className="w-4 h-4" />}
           >
             {isSubmitting

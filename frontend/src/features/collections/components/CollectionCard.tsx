@@ -98,7 +98,11 @@ export function CollectionCard({
             size="sm"
             onClick={(e) => {
               e.stopPropagation();
-              onEdit ? onEdit(collection) : onViewDetails(collection);
+              if (onEdit) {
+                onEdit(collection);
+              } else {
+                onViewDetails(collection);
+              }
             }}
             className="text-secondary-700 hover:text-primary-600 flex-shrink-0 min-h-[36px] px-2"
             aria-label={`Edit collection for ${collection.member_name || 'member'}`}

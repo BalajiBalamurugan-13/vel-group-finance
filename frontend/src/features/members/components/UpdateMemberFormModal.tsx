@@ -31,8 +31,8 @@ export function UpdateMemberFormModal({
   onSuccess,
 }: UpdateMemberFormModalProps) {
   const { language } = useLanguage();
-  const { data: groups = [], isLoading: isLoadingGroups } = useGroups();
-  const { places } = usePlacesRoute();
+  const { data: groups = [], isLoading: isLoadingGroups } = useGroups(undefined, { enabled: isOpen });
+  const { places } = usePlacesRoute({ enabled: isOpen });
   const { mutateAsync: updateMember, isPending: isUpdating } = useUpdateMember();
   const [apiError, setApiError] = useState<string | null>(null);
 

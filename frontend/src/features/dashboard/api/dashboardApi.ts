@@ -8,6 +8,7 @@ import { httpClient } from '@/lib/axios';
 import type { ApiResponse } from '@/types/common';
 import type {
   DashboardSummary,
+  DisbursementAuditResponse,
   MigrationStatusResponse,
   CompleteMigrationResponse,
 } from '../types';
@@ -15,6 +16,11 @@ import type {
 export const dashboardApi = {
   getSummary: async (): Promise<DashboardSummary> => {
     const { data } = await httpClient.get<ApiResponse<DashboardSummary>>('/dashboard');
+    return data.data;
+  },
+
+  getDisbursements: async (): Promise<DisbursementAuditResponse> => {
+    const { data } = await httpClient.get<ApiResponse<DisbursementAuditResponse>>('/dashboard/disbursements');
     return data.data;
   },
 

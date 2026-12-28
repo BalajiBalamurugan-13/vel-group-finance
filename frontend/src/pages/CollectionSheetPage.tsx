@@ -136,7 +136,10 @@ export function CollectionSheetPage() {
     for (const m of members) {
       if (!m.group_id) continue;
       if (m.status !== 'Active') continue;
-      if (m.total_weeks != null && m.total_weeks > 0 && (m.weeks_paid ?? 0) >= m.total_weeks) {
+      // Exclude members whose fixed-contract remaining balance is fully paid
+      if (m.outstanding_amount !== undefined && m.outstanding_amount !== null) {
+        if (Number(m.outstanding_amount) <= 0) continue;
+      } else if (m.total_weeks != null && m.total_weeks > 0 && (m.weeks_paid ?? 0) >= m.total_weeks) {
         continue;
       }
       const list = map.get(m.group_id) || [];
@@ -239,7 +242,7 @@ export function CollectionSheetPage() {
       const gMembers = membersByGroupId.get(g.id) || [];
       const fallbackInstallment = g.weekly_installment || g.scheme?.weekly_installment || 760;
       const groupSum = gMembers.reduce(
-        (sum, m) => sum + Number(m.weekly_installment || fallbackInstallment),
+        (sum, m) => sum + Number(m.next_installment_amount ?? m.weekly_installment ?? fallbackInstallment),
         0,
       );
       return acc + groupSum;
@@ -642,7 +645,7 @@ export function CollectionSheetPage() {
                       const groupMembers = item.members || [];
                       const weeklyInstallment = group.weekly_installment || group.scheme?.weekly_installment || 760;
                       const groupTarget = groupMembers.reduce(
-                        (sum, m) => sum + Number(m.weekly_installment || weeklyInstallment),
+                        (sum, m) => sum + Number(m.next_installment_amount ?? m.weekly_installment ?? weeklyInstallment),
                         0,
                       );
 
@@ -711,7 +714,7 @@ export function CollectionSheetPage() {
                                           } border-2 border-black inline-block rounded-xs bg-white shrink-0`}
                                         />
                                         <span className={`font-black ${amountTextSize} text-black shrink-0 print-elder-bold`}>
-                                          ₹{formatAmount(member.weekly_installment || weeklyInstallment)}
+                                          ₹{formatAmount(member.next_installment_amount ?? member.weekly_installment ?? weeklyInstallment)}
                                         </span>
                                       </div>
                                       {member.weeks_paid !== undefined && (

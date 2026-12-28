@@ -529,9 +529,13 @@ def test_group_enrich_dynamic_fields_one_active_member(mock_db):
         if table_name == "groups":
             mock_tbl.select.return_value.eq.return_value.execute.return_value.data = [MOCK_GROUP]
         elif table_name == "members":
-            mock_tbl.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = [
+            mock_tbl.select.return_value.eq.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = [
                 {"id": str(uuid4())}
             ]
+        elif table_name == "collections":
+            mock_tbl.select.return_value.eq.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = []
+        elif table_name == "settings":
+            mock_tbl.select.return_value.order.return_value.range.return_value.execute.return_value.data = []
         return mock_tbl
 
     mock_db.table.side_effect = table_router
@@ -550,10 +554,14 @@ def test_group_enrich_dynamic_fields_two_active_members(mock_db):
         if table_name == "groups":
             mock_tbl.select.return_value.eq.return_value.execute.return_value.data = [MOCK_GROUP]
         elif table_name == "members":
-            mock_tbl.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = [
+            mock_tbl.select.return_value.eq.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = [
                 {"id": str(uuid4())},
                 {"id": str(uuid4())},
             ]
+        elif table_name == "collections":
+            mock_tbl.select.return_value.eq.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = []
+        elif table_name == "settings":
+            mock_tbl.select.return_value.order.return_value.range.return_value.execute.return_value.data = []
         return mock_tbl
 
     mock_db.table.side_effect = table_router
@@ -571,7 +579,7 @@ def test_group_enrich_dynamic_fields_excludes_completed_and_closed_members(mock_
     service = GroupService(mock_db)
 
     mock_members_query = MagicMock()
-    mock_members_query.execute.return_value.data = [{"id": str(uuid4())}]
+    mock_members_query.order.return_value.range.return_value.execute.return_value.data = [{"id": str(uuid4())}]
 
     def table_router(table_name):
         mock_tbl = MagicMock()
@@ -579,6 +587,10 @@ def test_group_enrich_dynamic_fields_excludes_completed_and_closed_members(mock_
             mock_tbl.select.return_value.eq.return_value.execute.return_value.data = [MOCK_GROUP]
         elif table_name == "members":
             mock_tbl.select.return_value.eq.return_value.eq.return_value = mock_members_query
+        elif table_name == "collections":
+            mock_tbl.select.return_value.eq.return_value.eq.return_value.order.return_value.range.return_value.execute.return_value.data = []
+        elif table_name == "settings":
+            mock_tbl.select.return_value.order.return_value.range.return_value.execute.return_value.data = []
         return mock_tbl
 
     mock_db.table.side_effect = table_router

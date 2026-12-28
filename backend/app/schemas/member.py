@@ -144,11 +144,20 @@ class MemberResponse(MemberBase):
     note_cost: Optional[Decimal] = None
     cash_given: Optional[Decimal] = None
     weekly_installment: Optional[Decimal] = None
+    scheme_weekly_installment: Optional[Decimal] = None
+    contractual_repayment: Optional[Decimal] = None
     immediate_collection: Optional[Decimal] = None
     total_weeks: Optional[int] = None
+    scheduled_total_weeks: Optional[int] = None
     weeks_paid: Optional[int] = 0
+    remaining_installments: Optional[int] = None
+    next_installment_amount: Optional[Decimal] = None
+    final_installment_amount: Optional[Decimal] = None
+    next_week_number: Optional[int] = None
+    is_final_installment: Optional[bool] = False
     total_paid_amount: Optional[Decimal] = None
     outstanding_amount: Optional[Decimal] = None
+    overpaid_amount: Optional[Decimal] = None
     current_cycle: Optional[LoanCycleResponse] = None
     created_at: datetime
     updated_at: datetime

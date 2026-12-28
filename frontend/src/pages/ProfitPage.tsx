@@ -10,7 +10,9 @@ import {
   InvestmentSummaryCards,
   BusinessGrowthCards,
   ContractualProfitCards,
+  ProfitAuditModal,
   WeeklyFinancialTable,
+  type ProfitAuditStatusFilter,
 } from '@/features/profit';
 import { TrendingUp, RefreshCw, AlertCircle } from 'lucide-react';
 import { useLanguage } from '@/i18n';
@@ -19,6 +21,11 @@ export function ProfitPage() {
   const { t } = useLanguage();
   useDocumentTitle(`${t('profit.title')} | VEL Finance`);
   const [isRecordModalOpen, setIsRecordModalOpen] = useState(false);
+  const [auditModalState, setAuditModalState] = useState<{
+    isOpen: boolean;
+    status: ProfitAuditStatusFilter;
+    title?: string;
+  }>({ isOpen: false, status: 'all' });
 
   const {
     data: profitSummary,
@@ -77,31 +84,27 @@ export function ProfitPage() {
   return (
     <PageContainer>
       {/* ── Page Header ─────────────────────────────────────────────────── */}
-      <div className="mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <TrendingUp className="h-6 w-6 text-emerald-600" />
-            <h1 className="text-xl font-bold text-secondary-900">
-              {t('profit.title')}
-            </h1>
-          </div>
+      <div className="mb-5 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <TrendingUp className="h-5 w-5 text-primary-600" />
+          <h1 className="text-[22px] sm:text-[26px] font-semibold tracking-tight text-secondary-900">
+            {t('profit.title')}
+          </h1>
         </div>
 
-        <div className="flex items-center gap-2 self-start sm:self-auto">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={handleRefreshAll}
-            disabled={isRefreshing}
-            leftIcon={
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`}
-              />
-            }
-          >
-            {t('common.refresh')}
-          </Button>
-        </div>
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={handleRefreshAll}
+          disabled={isRefreshing}
+          leftIcon={
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin text-primary-600' : ''}`}
+            />
+          }
+        >
+          {t('common.refresh')}
+        </Button>
       </div>
 
       {isLoading ? (
@@ -116,8 +119,13 @@ export function ProfitPage() {
             onOpenRecordModal={() => setIsRecordModalOpen(true)}
           />
 
-          {/* Section 2: Loan Economics & Contractual Profit */}
-          <ContractualProfitCards summary={profitSummary} />
+          {/* Section 2: Loan Economics, Contractual Profit & R10 Recovered Profit Audit */}
+          <ContractualProfitCards
+            summary={profitSummary}
+            onOpenAudit={(status, title) =>
+              setAuditModalState({ isOpen: true, status, title })
+            }
+          />
 
           {/* Section 3: Business Growth & Group Funding Sources */}
           <BusinessGrowthCards summary={profitSummary} />
@@ -135,6 +143,14 @@ export function ProfitPage() {
         isOpen={isRecordModalOpen}
         onClose={() => setIsRecordModalOpen(false)}
         onSuccess={handleRefreshAll}
+      />
+
+      {/* Lazy-Loaded Member-Wise Profit Audit Modal */}
+      <ProfitAuditModal
+        isOpen={auditModalState.isOpen}
+        initialStatus={auditModalState.status}
+        titleOverride={auditModalState.title}
+        onClose={() => setAuditModalState((prev) => ({ ...prev, isOpen: false }))}
       />
     </PageContainer>
   );

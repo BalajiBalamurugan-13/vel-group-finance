@@ -1,110 +1,109 @@
 /**
- * VEL Finance — Design Token System
+ * VEL Finance — Design Token System (Option A — Cobalt)
  * ─────────────────────────────────────────────────────────────────────────────
  * Source of truth for all design tokens.
- *
- * Rules (per 09_DESIGN_SYSTEM.md):
- * - All tokens defined here as CSS custom properties.
- * - No component may hardcode any color, spacing, radius, or shadow.
- * - Tokens consumed by Tailwind v4 @theme block in globals.css.
- * - Token names follow a semantic naming convention, not a visual one.
- * - Dark theme: future-ready via a `.dark` class override (not implemented).
- *
- * Tailwind v4 note:
- * - In Tailwind v4, the design system is configured via CSS @theme,
- *   not tailwind.config.ts. This file is imported into globals.css.
+ * Palette: Deep Navy (#111C43), Confident Cobalt (#2D5BFA), Cool Off-White (#F3F6FD).
+ * Consumed by Tailwind v4 @theme inline block in globals.css.
  */
 
 :root {
-  /* ── Brand / Primary — Emerald (per 09_DESIGN_SYSTEM.md) ─────────────── */
-  --color-primary-50: #ecfdf5;
-  --color-primary-100: #d1fae5;
-  --color-primary-200: #a7f3d0;
-  --color-primary-300: #6ee7b7;
-  --color-primary-400: #34d399;
-  --color-primary-500: #10b981;
-  --color-primary-600: #059669;
-  --color-primary-700: #047857;
-  --color-primary-800: #065f46;
-  --color-primary-900: #064e3b;
-  --color-primary-950: #022c22;
+  /* ── Brand / Primary — Cobalt ────────────────────────────────────────── */
+  --color-primary-50: #eef3ff;
+  --color-primary-100: #e0e8ff;
+  --color-primary-200: #c6d4ff;
+  --color-primary-300: #9bb4ff;
+  --color-primary-400: #668bff;
+  --color-primary-500: #416df9;
+  --color-primary-600: #2d5bfa;
+  --color-primary-700: #2048dd;
+  --color-primary-800: #1b3cb3;
+  --color-primary-900: #142d81;
+  --color-primary-950: #111c43;
 
-  /* ── Secondary — Slate (per 09_DESIGN_SYSTEM.md) ─────────────────────── */
-  --color-secondary-50: #f8fafc;
-  --color-secondary-100: #f1f5f9;
-  --color-secondary-200: #e2e8f0;
-  --color-secondary-300: #cbd5e1;
-  --color-secondary-400: #94a3b8;
-  --color-secondary-500: #64748b;
-  --color-secondary-600: #475569;
-  --color-secondary-700: #334155;
-  --color-secondary-800: #1e293b;
-  --color-secondary-900: #0f172a;
-  --color-secondary-950: #020617;
+  /* ── Secondary — Cool Navy Slate ─────────────────────────────────────── */
+  --color-secondary-50: #f3f6fd;
+  --color-secondary-100: #eaf0ff;
+  --color-secondary-200: #dce4f3;
+  --color-secondary-300: #c3cfe6;
+  --color-secondary-400: #8a9ab5;
+  --color-secondary-500: #64738c;
+  --color-secondary-600: #475670;
+  --color-secondary-700: #303f5b;
+  --color-secondary-800: #1b2b4e;
+  --color-secondary-900: #102043;
+  --color-secondary-950: #0a142d;
 
-  /* ── Semantic — Success — Green (per 09_DESIGN_SYSTEM.md) ────────────── */
-  --color-success-50: #f0fdf4;
-  --color-success-100: #dcfce7;
-  --color-success-500: #22c55e;
-  --color-success-600: #16a34a;
-  --color-success-700: #15803d;
+  /* ── Semantic — Success — Green (positive cash / paid) ───────────────── */
+  --color-success-50: #f0fdf6;
+  --color-success-100: #d9f9e6;
+  --color-success-500: #16a34a;
+  --color-success-600: #15803d;
+  --color-success-700: #166534;
 
-  /* ── Semantic — Warning — Amber (per 09_DESIGN_SYSTEM.md) ───────────── */
+  /* ── Semantic — Warning — Amber (pending / overdue) ──────────────────── */
   --color-warning-50: #fffbeb;
   --color-warning-100: #fef3c7;
-  --color-warning-500: #f59e0b;
-  --color-warning-600: #d97706;
-  --color-warning-700: #b45309;
+  --color-warning-500: #d97706;
+  --color-warning-600: #b45309;
+  --color-warning-700: #92400e;
 
-  /* ── Semantic — Error — Red (per 09_DESIGN_SYSTEM.md) ───────────────── */
+  /* ── Semantic — Error — Red (expenses / risk) ────────────────────────── */
   --color-error-50: #fef2f2;
   --color-error-100: #fee2e2;
-  --color-error-500: #ef4444;
-  --color-error-600: #dc2626;
-  --color-error-700: #b91c1c;
+  --color-error-500: #dc2626;
+  --color-error-600: #b91c1c;
+  --color-error-700: #991b1b;
 
-  /* ── Semantic — Info — Blue (per 09_DESIGN_SYSTEM.md) ───────────────── */
-  --color-info-50: #eff6ff;
-  --color-info-100: #dbeafe;
-  --color-info-500: #3b82f6;
-  --color-info-600: #2563eb;
-  --color-info-700: #1d4ed8;
+  /* ── Semantic — Info — Cobalt Tint ───────────────────────────────────── */
+  --color-info-50: #eef3ff;
+  --color-info-100: #e0e8ff;
+  --color-info-500: #2d5bfa;
+  --color-info-600: #2048dd;
+  --color-info-700: #1b3cb3;
 
-  /* ── Surface System (per 09_DESIGN_SYSTEM.md) ────────────────────────── */
-  --color-background: #f8fafc;         /* Very light gray — app background */
+  /* ── Surface System ──────────────────────────────────────────────────── */
+  --color-background: #f3f6fd;         /* Cool off-white — app canvas */
   --color-surface: #ffffff;            /* Pure white — cards, panels */
   --color-surface-raised: #ffffff;     /* Dropdowns, popovers */
   --color-surface-overlay: #ffffff;    /* Dialogs, modals */
-  --color-border: #e2e8f0;             /* Soft gray — standard border */
-  --color-border-strong: #cbd5e1;      /* Stronger border for emphasis */
-  --color-border-subtle: #f1f5f9;      /* Subtle dividers */
+  --color-border: #dce4f3;             /* Subtle cool border */
+  --color-border-strong: #c3cfe6;      /* Stronger border */
+  --color-border-subtle: #eaf0ff;      /* Hairline divider */
 
   /* ── Text System ─────────────────────────────────────────────────────── */
-  --color-text-primary: #0f172a;       /* Main content text */
-  --color-text-secondary: #475569;     /* Supporting text */
-  --color-text-tertiary: #94a3b8;      /* Captions, placeholders */
-  --color-text-disabled: #cbd5e1;      /* Disabled state text */
-  --color-text-inverse: #ffffff;       /* Text on dark backgrounds */
-  --color-text-brand: #059669;         /* Brand-colored text */
+  --color-text-primary: #102043;       /* Deep navy ink */
+  --color-text-secondary: #64738c;     /* Muted slate-blue */
+  --color-text-tertiary: #8a9ab5;      /* Captions, placeholders */
+  --color-text-disabled: #c3cfe6;      /* Disabled state */
+  --color-text-inverse: #ffffff;       /* Text on navy/cobalt */
+  --color-text-brand: #2048dd;         /* Cobalt link / brand text */
 
-  /* ── Financial UI Colors (per 09_DESIGN_SYSTEM.md) ──────────────────── */
-  --color-financial-positive: #16a34a; /* Positive amounts — green */
-  --color-financial-outstanding: #d97706; /* Outstanding — amber */
-  --color-financial-overdue: #dc2626;  /* Overdue — red */
-  --color-financial-neutral: #475569;  /* Neutral financial values */
+  /* ── Cobalt Shell & Hero Tokens ──────────────────────────────────────── */
+  --color-sidebar-bg: #111c43;
+  --color-sidebar-text: #c7d4f4;
+  --color-sidebar-active: #203e84;
+  --color-sidebar-mark: #5b80ff;
+  --color-hero-start: #142d81;
+  --color-hero-end: #2b59ed;
 
-  /* ── Typography (per 09_DESIGN_SYSTEM.md) ────────────────────────────── */
-  --font-family-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  --font-family-mono: ui-monospace, 'Cascadia Code', 'Source Code Pro', Menlo, Consolas, monospace;
+  /* ── Financial UI Colors ─────────────────────────────────────────────── */
+  --color-financial-positive: #15803d;
+  --color-financial-outstanding: #b45309;
+  --color-financial-overdue: #b91c1c;
+  --color-financial-neutral: #475670;
 
-  --font-size-xs: 0.75rem;    /* 12px */
-  --font-size-sm: 0.875rem;   /* 14px */
-  --font-size-base: 1rem;     /* 16px */
-  --font-size-lg: 1.125rem;   /* 18px */
-  --font-size-xl: 1.25rem;    /* 20px */
-  --font-size-2xl: 1.5rem;    /* 24px */
-  --font-size-3xl: 1.875rem;  /* 30px */
-  --font-size-4xl: 2.25rem;   /* 36px */
+  /* ── Typography ──────────────────────────────────────────────────────── */
+  --font-family-sans: 'Inter', 'Noto Sans Tamil', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-family-mono: 'Inter', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+
+  --font-size-xs: 0.75rem;
+  --font-size-sm: 0.875rem;
+  --font-size-base: 1rem;
+  --font-size-lg: 1.125rem;
+  --font-size-xl: 1.25rem;
+  --font-size-2xl: 1.5rem;
+  --font-size-3xl: 1.875rem;
+  --font-size-4xl: 2.25rem;
 
   --font-weight-normal: 400;
   --font-weight-medium: 500;
@@ -116,7 +115,7 @@
   --line-height-normal: 1.5;
   --line-height-relaxed: 1.625;
 
-  /* ── Spacing — 8px base grid (per 09_DESIGN_SYSTEM.md) ─────────────── */
+  /* ── Spacing — 8px base grid ─────────────────────────────────────────── */
   --spacing-0: 0px;
   --spacing-1: 4px;
   --spacing-2: 8px;
@@ -130,19 +129,19 @@
   --spacing-20: 80px;
   --spacing-24: 96px;
 
-  /* ── Border Radius (per 09_DESIGN_SYSTEM.md) ────────────────────────── */
+  /* ── Border Radius ───────────────────────────────────────────────────── */
   --radius-sm: 8px;
   --radius-md: 12px;
   --radius-lg: 16px;
-  --radius-xl: 24px;
+  --radius-xl: 20px;
   --radius-full: 9999px;
 
-  /* ── Shadows / Elevation (per 09_DESIGN_SYSTEM.md — subtle only) ─────── */
-  --shadow-xs: 0 1px 2px 0 rgb(0 0 0 / 0.05);
-  --shadow-sm: 0 1px 3px 0 rgb(0 0 0 / 0.07), 0 1px 2px -1px rgb(0 0 0 / 0.07);
-  --shadow-md: 0 4px 6px -1px rgb(0 0 0 / 0.07), 0 2px 4px -2px rgb(0 0 0 / 0.07);
-  --shadow-lg: 0 10px 15px -3px rgb(0 0 0 / 0.07), 0 4px 6px -4px rgb(0 0 0 / 0.07);
-  --shadow-xl: 0 20px 25px -5px rgb(0 0 0 / 0.07), 0 8px 10px -6px rgb(0 0 0 / 0.07);
+  /* ── Shadows / Elevation (restrained banking shadows) ────────────────── */
+  --shadow-xs: 0 1px 2px 0 rgb(16 32 67 / 0.04);
+  --shadow-sm: 0 1px 3px 0 rgb(16 32 67 / 0.05), 0 1px 2px -1px rgb(16 32 67 / 0.04);
+  --shadow-md: 0 4px 12px -2px rgb(16 32 67 / 0.06), 0 2px 4px -2px rgb(16 32 67 / 0.04);
+  --shadow-lg: 0 10px 24px -6px rgb(16 32 67 / 0.10), 0 4px 8px -4px rgb(16 32 67 / 0.05);
+  --shadow-xl: 0 20px 32px -10px rgb(16 32 67 / 0.14), 0 8px 12px -6px rgb(16 32 67 / 0.06);
 
   /* ── Z-Index System ──────────────────────────────────────────────────── */
   --z-base: 0;
@@ -154,7 +153,7 @@
   --z-toast: 500;
   --z-tooltip: 600;
 
-  /* ── Animation / Motion (per 09_DESIGN_SYSTEM.md — 150ms–250ms) ─────── */
+  /* ── Animation / Motion ──────────────────────────────────────────────── */
   --duration-fast: 150ms;
   --duration-normal: 200ms;
   --duration-slow: 250ms;
@@ -164,13 +163,10 @@
   --easing-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 
   /* ── Layout ──────────────────────────────────────────────────────────── */
-  --sidebar-width: 256px;
+  --sidebar-width: 248px;
   --sidebar-collapsed-width: 72px;
   --header-height: 64px;
-  --mobile-header-height: 56px;
-  --bottom-nav-height: 64px;
-  --content-max-width: 1440px;
+  --mobile-header-height: 58px;
+  --bottom-nav-height: 0px;
+  --content-max-width: 1280px;
 }
-
-/* ── Dark Theme — structure ready, not activated (per 09_DESIGN_SYSTEM.md) ─ */
-/* .dark { } */

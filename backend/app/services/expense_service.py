@@ -1,26 +1,57 @@
 """
 VEL Finance — Expense Service
 =============================
-Handles tracking of business expenses (e.g., travel, paper, tea/petrol).
-Expenses directly deduct from operational Available Cash on the Dashboard.
-Matches the behavior in Vel Finance DL.
+Handles tracking of business expenses and cash withdrawals (e.g., Lender Repayment).
+All recorded expenses & lender repayments directly deduct from Available Cash
+on the Dashboard.
+
+Storage note:
+Migration 007 (public.expenses table) is NOT applied in production yet, so
+production currently persists entries in settings['business_expenses'].
+This service handles the missing-table error (PGRST205 / relation does not exist)
+explicitly while propagating all other database errors instead of silently
+returning zeros or empty lists. If both stores ever contain records, entries
+are merged and deduplicated by id to prevent double-counting.
 """
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
 import logging
 from typing import Optional
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from fastapi import HTTPException
 from supabase import Client
 
-from app.schemas.expense import ExpenseCreate, ExpenseUpdate
-from app.services.dashboard_service import invalidate_dashboard_cache
+from app.core.business_week import get_ist_today
+from app.schemas.expense import ExpenseCreate, ExpenseUpdate, is_lender_repayment_category
 
 logger = logging.getLogger(__name__)
 
 SETTINGS_KEY_EXPENSES = "business_expenses"
+PAGE_SIZE = 1000
+
+
+def is_missing_expenses_table_error(exc: Exception) -> bool:
+    """
+    Returns True ONLY when the exception indicates that the `expenses` table
+    does not exist in Supabase/PostgREST schema cache.
+    All other errors (network, auth, timeout, constraint violations) must fail loudly.
+    """
+    msg = str(exc).lower()
+    if "pgrst205" in msg:
+        return True
+    if "could not find the table" in msg and "expenses" in msg:
+        return True
+    if "relation" in msg and "expenses" in msg and "does not exist" in msg:
+        return True
+    return False
+
+
+def _invalidate_dashboard_cache() -> None:
+    # Local import avoids circular dependency with dashboard_service.py
+    from app.services.dashboard_service import invalidate_dashboard_cache
+    invalidate_dashboard_cache()
 
 
 class ExpenseService:
@@ -28,70 +59,134 @@ class ExpenseService:
         self.db = db
 
     def _load_expenses_from_settings(self) -> list[dict]:
-        """Loads expenses stored in the settings table."""
-        try:
-            res = (
-                self.db.table("settings")
-                .select("value")
-                .eq("key", SETTINGS_KEY_EXPENSES)
-                .limit(1)
-                .execute()
-            )
-            if res.data and res.data[0].get("value"):
-                return json.loads(res.data[0]["value"])
+        """
+        Loads expenses stored in settings['business_expenses'].
+        Propagates database and JSON-corruption errors instead of silently returning [].
+        """
+        res = (
+            self.db.table("settings")
+            .select("key, value")
+            .eq("key", SETTINGS_KEY_EXPENSES)
+            .limit(1)
+            .execute()
+        )
+        rows = res.data or []
+        target_row = next(
+            (r for r in rows if r.get("key") in (None, SETTINGS_KEY_EXPENSES)),
+            None,
+        )
+        if not target_row or not target_row.get("value"):
             return []
-        except Exception as e:
-            logger.error("Failed to load expenses from settings: %s", e)
-            return []
+
+        parsed = json.loads(target_row["value"])
+        if not isinstance(parsed, list):
+            raise ValueError(f"Expected list in settings['{SETTINGS_KEY_EXPENSES}'], got {type(parsed).__name__}")
+        return parsed
 
     def _save_expenses_to_settings(self, expenses: list[dict]) -> None:
         """Saves expenses into the settings table."""
         val_str = json.dumps(expenses, ensure_ascii=False)
         now_iso = datetime.now(timezone.utc).isoformat()
+        existing = (
+            self.db.table("settings")
+            .select("id")
+            .eq("key", SETTINGS_KEY_EXPENSES)
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            self.db.table("settings").update({
+                "value": val_str,
+                "updated_at": now_iso,
+            }).eq("key", SETTINGS_KEY_EXPENSES).execute()
+        else:
+            self.db.table("settings").insert({
+                "key": SETTINGS_KEY_EXPENSES,
+                "value": val_str,
+                "description": "Business expenses and cash withdrawals list",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+            }).execute()
+
+    def _fetch_all_table_expenses(self) -> tuple[list[dict], bool]:
+        """
+        Paginates all rows from public.expenses.
+        Returns (rows, table_exists). Returns ([], False) ONLY if the table is missing.
+        Re-raises any other database error.
+        """
+        rows: list[dict] = []
+        offset = 0
         try:
-            existing = (
-                self.db.table("settings")
-                .select("id")
-                .eq("key", SETTINGS_KEY_EXPENSES)
-                .limit(1)
-                .execute()
-            )
-            if existing.data:
-                self.db.table("settings").update({
-                    "value": val_str,
-                    "updated_at": now_iso,
-                }).eq("key", SETTINGS_KEY_EXPENSES).execute()
-            else:
-                self.db.table("settings").insert({
-                    "key": SETTINGS_KEY_EXPENSES,
-                    "value": val_str,
-                    "description": "Business expenses list",
-                    "created_at": now_iso,
-                    "updated_at": now_iso,
-                }).execute()
+            while True:
+                res = (
+                    self.db.table("expenses")
+                    .select("*")
+                    .order("id", desc=False)
+                    .range(offset, offset + PAGE_SIZE - 1)
+                    .execute()
+                )
+                page = res.data or []
+                if not isinstance(page, list):
+                    raise ValueError("Unexpected non-list response from expenses query")
+                rows.extend(page)
+                if len(page) < PAGE_SIZE:
+                    break
+                offset += PAGE_SIZE
+            return rows, True
         except Exception as e:
-            logger.error("Failed to save expenses to settings: %s", e)
+            if is_missing_expenses_table_error(e):
+                logger.info("public.expenses table not present (using settings['%s']).", SETTINGS_KEY_EXPENSES)
+                return [], False
+            logger.error("Database error querying expenses table: %s", e)
             raise
+
+    def get_merged_expenses(self) -> list[dict]:
+        """
+        Returns ALL expense/withdrawal records across public.expenses (if present)
+        and legacy settings['business_expenses'], deduplicated by id (table wins).
+        No row cap applied.
+        """
+        table_rows, _ = self._fetch_all_table_expenses()
+        settings_rows = self._load_expenses_from_settings()
+
+        merged_by_id: dict[str, dict] = {}
+        unkeyed_rows: list[dict] = []
+
+        for row in settings_rows:
+            rid = str(row["id"]) if row.get("id") is not None else ""
+            if rid:
+                merged_by_id[rid] = row
+            else:
+                unkeyed_rows.append(row)
+
+        for row in table_rows:
+            rid = str(row["id"]) if row.get("id") is not None else ""
+            if rid:
+                merged_by_id[rid] = row
+            else:
+                unkeyed_rows.append(row)
+
+        return list(merged_by_id.values()) + unkeyed_rows
 
     def add_expense(self, data: ExpenseCreate) -> dict:
         """
-        Adds a new expense.
-        Invalidates dashboard cache so available cash updates immediately.
+        Adds a new expense or lender repayment withdrawal.
+        Invalidates dashboard cache so Available Cash updates immediately.
         """
         expense_id = str(uuid4())
         now_iso = datetime.now(timezone.utc).isoformat()
         date_str = data.date.isoformat() if hasattr(data.date, "isoformat") else str(data.date)[:10]
+        category = (data.category or "General").strip() or "General"
 
         record = {
             "id": expense_id,
             "amount": float(data.amount),
             "note": data.note.strip(),
             "date": date_str,
-            "category": data.category or "General",
+            "category": category,
             "created_at": now_iso,
         }
 
-        # Attempt inserting into 'expenses' table if it exists
         saved_via_table = False
         try:
             res = self.db.table("expenses").insert({
@@ -99,23 +194,25 @@ class ExpenseService:
                 "amount": float(data.amount),
                 "note": data.note.strip(),
                 "date": date_str,
-                "category": data.category or "General",
+                "category": category,
                 "created_at": now_iso,
             }).execute()
             if res.data:
                 saved_via_table = True
         except Exception as e:
-            logger.debug("Expenses table not used, falling back to settings table: %s", e)
+            if is_missing_expenses_table_error(e):
+                logger.info("public.expenses table missing; saving expense to settings['%s'].", SETTINGS_KEY_EXPENSES)
+            else:
+                logger.error("Failed to insert expense into expenses table: %s", e)
+                raise
 
         if not saved_via_table:
-            # Fallback to persistent settings table
             expenses = self._load_expenses_from_settings()
             expenses.insert(0, record)
             self._save_expenses_to_settings(expenses)
 
-        # Invalidate dashboard cache immediately
-        invalidate_dashboard_cache()
-        logger.info("Added expense: %s, amount: %s", record["note"], record["amount"])
+        _invalidate_dashboard_cache()
+        logger.info("Added expense: category=%s, amount=%s", category, record["amount"])
         return record
 
     def get_expenses(
@@ -125,49 +222,37 @@ class ExpenseService:
         limit: int = 100,
     ) -> list[dict]:
         """
-        Retrieves expenses, ordered newest first.
+        Retrieves expenses and lender repayments, ordered newest first.
         """
-        # Try expenses table first
-        try:
-            q = self.db.table("expenses").select("*").order("date", desc=True).limit(limit)
-            if start_date:
-                q = q.gte("date", start_date.isoformat())
-            if end_date:
-                q = q.lte("date", end_date.isoformat())
-            res = q.execute()
-            if res.data:
-                return res.data
-        except Exception:
-            pass
-
-        # Fallback to settings
-        expenses = self._load_expenses_from_settings()
-        filtered = expenses
+        filtered = self.get_merged_expenses()
         if start_date:
             s_str = start_date.isoformat()
-            filtered = [e for e in filtered if str(e.get("date", "")) >= s_str]
+            filtered = [e for e in filtered if str(e.get("date", ""))[:10] >= s_str]
         if end_date:
             e_str = end_date.isoformat()
-            filtered = [e for e in filtered if str(e.get("date", "")) <= e_str]
+            filtered = [e for e in filtered if str(e.get("date", ""))[:10] <= e_str]
 
-        # Sort descending by date and created_at
-        filtered.sort(key=lambda x: (str(x.get("date", "")), str(x.get("created_at", ""))), reverse=True)
+        filtered.sort(
+            key=lambda x: (str(x.get("date", ""))[:10], str(x.get("created_at", ""))),
+            reverse=True,
+        )
         return filtered[:limit]
 
     def delete_expense(self, expense_id: str) -> bool:
         """
-        Deletes an expense by ID.
+        Deletes an expense/withdrawal by ID.
+        Propagates non-missing-table database errors.
         """
         deleted = False
-        # Try expenses table
         try:
             res = self.db.table("expenses").delete().eq("id", expense_id).execute()
             if res.data:
                 deleted = True
-        except Exception:
-            pass
+        except Exception as e:
+            if not is_missing_expenses_table_error(e):
+                logger.error("Failed to delete expense from expenses table: %s", e)
+                raise
 
-        # Also remove from settings
         expenses = self._load_expenses_from_settings()
         new_list = [e for e in expenses if str(e.get("id")) != str(expense_id)]
         if len(new_list) < len(expenses):
@@ -175,14 +260,15 @@ class ExpenseService:
             deleted = True
 
         if deleted:
-            invalidate_dashboard_cache()
+            _invalidate_dashboard_cache()
         return deleted
 
     def update_expense(self, expense_id: str, data: ExpenseUpdate) -> dict:
         """
-        Updates an expense by ID and recalculates Available Cash.
+        Updates an expense/withdrawal by ID and recalculates Available Cash.
+        Propagates non-missing-table database errors.
         """
-        update_fields = {}
+        update_fields: dict = {}
         if data.amount is not None:
             update_fields["amount"] = float(data.amount)
         if data.note is not None:
@@ -190,21 +276,21 @@ class ExpenseService:
         if data.date is not None:
             update_fields["date"] = data.date.isoformat() if hasattr(data.date, "isoformat") else str(data.date)[:10]
         if data.category is not None:
-            update_fields["category"] = data.category.strip()
+            update_fields["category"] = data.category.strip() or "General"
 
         if not update_fields:
             raise HTTPException(status_code=400, detail="No fields provided for update.")
 
         updated_record = None
-        # Try table
         try:
             res = self.db.table("expenses").update(update_fields).eq("id", expense_id).execute()
             if res.data:
                 updated_record = res.data[0]
-        except Exception:
-            pass
+        except Exception as e:
+            if not is_missing_expenses_table_error(e):
+                logger.error("Failed to update expense in expenses table: %s", e)
+                raise
 
-        # Also update in settings
         expenses = self._load_expenses_from_settings()
         found_in_settings = False
         for e in expenses:
@@ -221,30 +307,16 @@ class ExpenseService:
         if not updated_record:
             raise HTTPException(status_code=404, detail="Expense not found.")
 
-        invalidate_dashboard_cache()
+        _invalidate_dashboard_cache()
         return updated_record
 
     def get_total_expenses(self) -> Decimal:
         """
-        Calculates the grand total of all expenses.
-        Used by DashboardService.
+        Calculates the exact grand total of all expenses & lender repayments.
+        Uses Decimal arithmetic across all deduplicated records with no row cap.
         """
-        # Try expenses table
-        try:
-            res = self.db.table("expenses").select("amount").execute()
-            if res.data is not None:
-                tot = Decimal("0.00")
-                for r in res.data:
-                    amt = r.get("amount")
-                    if amt is not None:
-                        tot += Decimal(str(amt))
-                return tot
-        except Exception:
-            pass
-
-        expenses = self._load_expenses_from_settings()
         tot = Decimal("0.00")
-        for e in expenses:
+        for e in self.get_merged_expenses():
             amt = e.get("amount")
             if amt is not None:
                 tot += Decimal(str(amt))
@@ -252,23 +324,56 @@ class ExpenseService:
 
     def get_summary(self, target_date: Optional[date] = None) -> dict:
         """
-        Returns full expense summary with total, today's expense, and list.
+        Returns full expense summary with uncapped exact totals split between
+        operating expenses and lender repayments, plus IST today-only breakdowns
+        and recent entries list.
         """
-        today_val = (target_date or date.today()).isoformat()
-        expenses = self.get_expenses(limit=200)
+        today_val = (target_date or get_ist_today()).isoformat()
+        all_expenses = self.get_merged_expenses()
+        all_expenses.sort(
+            key=lambda x: (str(x.get("date", ""))[:10], str(x.get("created_at", ""))),
+            reverse=True,
+        )
 
         total_expense = Decimal("0.00")
         today_expense = Decimal("0.00")
+        today_operating_expense = Decimal("0.00")
+        today_operating_expense_count = 0
+        today_lender_repayment = Decimal("0.00")
+        today_lender_repayment_count = 0
+        operating_expense_total = Decimal("0.00")
+        lender_repayment_total = Decimal("0.00")
 
-        for e in expenses:
-            amt = Decimal(str(e.get("amount") or 0))
+        for e in all_expenses:
+            amt = Decimal(str(e.get("amount") or "0.00"))
+            is_lender = is_lender_repayment_category(e.get("category"))
+            exp_date = str(e.get("date", ""))[:10]
+
             total_expense += amt
-            if str(e.get("date", ""))[:10] == today_val:
+            if is_lender:
+                lender_repayment_total += amt
+            else:
+                operating_expense_total += amt
+
+            if exp_date == today_val:
                 today_expense += amt
+                if is_lender:
+                    today_lender_repayment += amt
+                    today_lender_repayment_count += 1
+                else:
+                    today_operating_expense += amt
+                    today_operating_expense_count += 1
 
         return {
+            "business_date": today_val,
             "total_expense": total_expense,
             "today_expense": today_expense,
-            "count": len(expenses),
-            "expenses": expenses,
+            "today_operating_expense": today_operating_expense,
+            "today_operating_expense_count": today_operating_expense_count,
+            "today_lender_repayment": today_lender_repayment,
+            "today_lender_repayment_count": today_lender_repayment_count,
+            "operating_expense_total": operating_expense_total,
+            "lender_repayment_total": lender_repayment_total,
+            "count": len(all_expenses),
+            "expenses": all_expenses[:200],
         }

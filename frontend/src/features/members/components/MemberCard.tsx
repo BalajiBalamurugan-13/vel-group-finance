@@ -30,23 +30,28 @@ export function MemberCard({
   const weeklyInstallment = Number(member.weekly_installment || 0);
   const immediateCollection = Number(member.immediate_collection || 0);
 
-  // Repayment progress — from backend bulk query (same source as MemberDetailsModal)
+  // Repayment progress — strictly from backend fixed-contract schedule
   const weeksPaid = member.weeks_paid ?? 0;
   const totalWeeks = Number(
+    member.scheduled_total_weeks ||
     member.total_weeks ||
-    (member as any).group?.scheme?.total_weeks ||
     18
   );
+  const contractualRepayment = Number(member.contractual_repayment || 0);
+  const totalPaid = Number(member.total_paid_amount || 0);
   const progressPct =
-    totalWeeks > 0 ? Math.min((weeksPaid / totalWeeks) * 100, 100) : 0;
+    contractualRepayment > 0
+      ? Math.min((totalPaid / contractualRepayment) * 100, 100)
+      : totalWeeks > 0
+      ? Math.min((weeksPaid / totalWeeks) * 100, 100)
+      : 0;
 
-  // Authoritative Formula 5: Outstanding Balance = remaining_installments × weekly_installment
-  // (Only Active members carry outstanding balance; Completed/Closed is 0)
+  // Authoritative remaining balance from backend (never multiplies override × scheme weeks)
   const balance =
     member.outstanding_amount !== undefined && member.outstanding_amount !== null
       ? Number(member.outstanding_amount)
-      : member.status === 'Active' && totalWeeks > 0
-      ? Math.max(0, totalWeeks - weeksPaid) * weeklyInstallment
+      : member.status === 'Active' && contractualRepayment > 0
+      ? Math.max(0, contractualRepayment - totalPaid)
       : 0;
 
   return (

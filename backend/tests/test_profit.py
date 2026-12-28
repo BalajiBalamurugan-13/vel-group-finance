@@ -95,6 +95,7 @@ def test_profit_service_aggregation():
         sel.order.return_value = sel
         sel.eq.return_value = sel
         sel.in_.return_value = sel
+        sel.range.return_value = sel
 
         if name == "investments":
             sel.execute.return_value.data = [
