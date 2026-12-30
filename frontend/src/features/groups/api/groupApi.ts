@@ -1,11 +1,16 @@
 import { httpClient } from '@/lib/axios';
 import type { ApiResponse } from '@/types/common';
 import type {
+  EligibleCustomerItem,
   Group,
   GroupCreate,
+  GroupRoundHistoryItem,
   GroupStatusUpdate,
   GroupSuggestNameResponse,
   GroupUpdate,
+  RenewalConfirmResponse,
+  RenewalPreviewRequest,
+  RenewalPreviewResponse,
 } from '../types';
 
 export const groupApi = {
@@ -74,6 +79,65 @@ export const groupApi = {
     const { data } = await httpClient.patch<ApiResponse<Group>>(
       `/groups/${id}/status`,
       payload,
+    );
+    return data.data;
+  },
+
+  getGroupRounds: async (groupId: string): Promise<GroupRoundHistoryItem[]> => {
+    const { data } = await httpClient.get<ApiResponse<GroupRoundHistoryItem[]>>(
+      `/groups/${groupId}/rounds`,
+    );
+    return data.data;
+  },
+
+  getDefaultRenewalPreview: async (groupId: string): Promise<RenewalPreviewResponse> => {
+    const { data } = await httpClient.get<ApiResponse<RenewalPreviewResponse>>(
+      `/groups/${groupId}/renewal-preview`,
+    );
+    return data.data;
+  },
+
+  calculateRenewalPreview: async ({
+    groupId,
+    payload,
+  }: {
+    groupId: string;
+    payload: RenewalPreviewRequest;
+  }): Promise<RenewalPreviewResponse> => {
+    const { data } = await httpClient.post<ApiResponse<RenewalPreviewResponse>>(
+      `/groups/${groupId}/renewal-preview`,
+      payload,
+    );
+    return data.data;
+  },
+
+  renewGroup: async ({
+    groupId,
+    payload,
+    idempotencyKey,
+  }: {
+    groupId: string;
+    payload: RenewalPreviewRequest;
+    idempotencyKey: string;
+  }): Promise<RenewalConfirmResponse> => {
+    const { data } = await httpClient.post<ApiResponse<RenewalConfirmResponse>>(
+      `/groups/${groupId}/renew`,
+      { ...payload, idempotency_key: idempotencyKey },
+      { headers: { 'Idempotency-Key': idempotencyKey } },
+    );
+    return data.data;
+  },
+
+  getEligibleCustomers: async (params?: {
+    search?: string;
+    excludeGroupId?: string;
+  }): Promise<EligibleCustomerItem[]> => {
+    const qs = new URLSearchParams();
+    if (params?.search?.trim()) qs.append('search', params.search.trim());
+    if (params?.excludeGroupId) qs.append('exclude_group_id', params.excludeGroupId);
+    const q = qs.toString();
+    const { data } = await httpClient.get<ApiResponse<EligibleCustomerItem[]>>(
+      `/groups/eligible-customers${q ? `?${q}` : ''}`,
     );
     return data.data;
   },

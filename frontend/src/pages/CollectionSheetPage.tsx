@@ -658,6 +658,7 @@ export function CollectionSheetPage() {
                           <div className="w-[13%] shrink-0 border-r-2 border-black pr-1.5 flex flex-col justify-center">
                             <div className="font-black text-[12px] text-black leading-tight line-clamp-2 print-elder-bold">
                               #{item.groupIndex}. {group.group_name}
+                              {(group.current_round_number ?? 1) > 1 ? ` (R${group.current_round_number})` : ''}
                             </div>
                           </div>
 

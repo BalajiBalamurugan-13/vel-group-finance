@@ -1,17 +1,20 @@
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
-import { Edit2, Play, CheckCircle2 } from 'lucide-react';
+import { Edit2, Play, CheckCircle2, RefreshCw, History } from 'lucide-react';
 import { GroupStatusBadge } from './GroupStatusBadge';
 import {
   type PlaceRouteConfig,
   resolvePlaceRouteInfo,
 } from '@/features/places';
+import { useLanguage } from '@/i18n';
 import type { Group, GroupStatus } from '../types';
 
 interface GroupTableProps {
   groups: Group[];
   onEdit: (group: Group) => void;
   onRequestStatusChange: (group: Group, targetStatus: GroupStatus) => void;
+  onRenew?: (group: Group) => void;
+  onViewRounds?: (group: Group) => void;
   formatMoney: (val: number) => string;
   places?: PlaceRouteConfig[];
   placeLookup?: Map<string, PlaceRouteConfig>;
@@ -21,10 +24,13 @@ export function GroupTable({
   groups,
   onEdit,
   onRequestStatusChange,
+  onRenew,
+  onViewRounds,
   formatMoney,
   places = [],
   placeLookup = new Map(),
 }: GroupTableProps) {
+  const { language } = useLanguage();
   return (
     <Card noPadding className="overflow-hidden">
       <div className="overflow-x-auto">
@@ -71,6 +77,11 @@ export function GroupTable({
                     {group.group_code && (
                       <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-secondary-100 text-secondary-600 flex-shrink-0">
                         {group.group_code}
+                      </span>
+                    )}
+                    {(group.current_round_number ?? 1) > 1 && (
+                      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-primary-50 text-primary-700 border border-primary-200 flex-shrink-0">
+                        R{group.current_round_number}
                       </span>
                     )}
                   </div>
@@ -126,7 +137,12 @@ export function GroupTable({
                   {group.member_count}
                 </td>
                 <td className="px-4 py-3 text-right font-semibold text-secondary-900 tabular-nums">
-                  {formatMoney(group.total_group_amount)}
+                  <div>{formatMoney(group.total_group_amount)}</div>
+                  {(group.current_round_number ?? 1) > 1 && group.current_round_collected != null && (
+                    <span className="block text-[10px] font-medium text-emerald-700 mt-0.5">
+                      R{group.current_round_number} paid: {formatMoney(Number(group.current_round_collected))}
+                    </span>
+                  )}
                 </td>
                 <td className="px-4 py-3 text-secondary-600">
                   <span className="tabular-nums">{group.start_date || '—'}</span>
@@ -178,9 +194,20 @@ export function GroupTable({
                       </>
                     )}
 
-                    {/* Active: Edit + Complete */}
+                    {/* Active: Edit + Rounds (when R2+) + Complete */}
                     {group.status === 'Active' && (
                       <>
+                        {onViewRounds && (group.current_round_number ?? 1) > 1 && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            leftIcon={<History className="h-3.5 w-3.5" />}
+                            onClick={() => onViewRounds(group)}
+                            title="View round history"
+                          >
+                            {language === 'ta' ? 'சுற்றுகள்' : 'Rounds'}
+                          </Button>
+                        )}
                         <Button
                           variant="ghost"
                           size="sm"
@@ -201,9 +228,30 @@ export function GroupTable({
                       </>
                     )}
 
-                    {/* Completed: Read-only */}
+                    {/* Completed: Round History + Renew Loan */}
                     {group.status === 'Completed' && (
-                      <span className="text-xs text-secondary-400">Completed</span>
+                      <>
+                        {onViewRounds && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            leftIcon={<History className="h-3.5 w-3.5" />}
+                            onClick={() => onViewRounds(group)}
+                          >
+                            {language === 'ta' ? 'சுற்றுகள்' : 'Rounds'}
+                          </Button>
+                        )}
+                        {onRenew && (
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                            onClick={() => onRenew(group)}
+                          >
+                            {language === 'ta' ? 'புதுப்பி' : 'Renew Loan'}
+                          </Button>
+                        )}
+                      </>
                     )}
 
                     {/* Closed: Read-only */}

@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from supabase import Client
 
 from app.core.business_week import get_business_week
+from app.core.cash_guard import cash_ledger_lock
 from app.schemas.investment import InvestmentCreate
 from app.services.dashboard_service import invalidate_dashboard_cache
 
@@ -84,44 +85,46 @@ class InvestmentService:
     def create_investment(self, data: InvestmentCreate) -> dict:
         """
         Record owner investment (Initial or Additional).
+        Serialized via cash_ledger_lock matching Migration 011's DB advisory lock.
         """
-        payload = {
-            "investment_type": data.investment_type,
-            "amount": float(data.amount),
-            "investment_date": data.investment_date.isoformat(),
-            "description": data.description,
-        }
-        if data.group_id:
-            payload["group_id"] = str(data.group_id)
+        with cash_ledger_lock:
+            payload = {
+                "investment_type": data.investment_type,
+                "amount": float(data.amount),
+                "investment_date": data.investment_date.isoformat(),
+                "description": data.description,
+            }
+            if data.group_id:
+                payload["group_id"] = str(data.group_id)
 
-        try:
-            response = self.db.table("investments").insert(payload).execute()
-        except Exception as e:
-            if "group_id" in str(e).lower() and "group_id" in payload:
-                payload.pop("group_id", None)
-                try:
-                    response = self.db.table("investments").insert(payload).execute()
-                except Exception as e2:
-                    raise HTTPException(status_code=500, detail=f"Failed to record investment: {e2}")
-            elif "does not exist" in str(e).lower() or "pgrst205" in str(e).lower():
-                raise HTTPException(
-                    status_code=503,
-                    detail=(
-                        "Investments table is not yet installed in Supabase. "
-                        "Please apply migration 003_accounting_profit_model.sql in your Supabase SQL editor."
-                    ),
-                )
-            else:
-                raise HTTPException(status_code=500, detail=f"Failed to record investment: {e}")
+            try:
+                response = self.db.table("investments").insert(payload).execute()
+            except Exception as e:
+                if "group_id" in str(e).lower() and "group_id" in payload:
+                    payload.pop("group_id", None)
+                    try:
+                        response = self.db.table("investments").insert(payload).execute()
+                    except Exception as e2:
+                        raise HTTPException(status_code=500, detail=f"Failed to record investment: {e2}")
+                elif "does not exist" in str(e).lower() or "pgrst205" in str(e).lower():
+                    raise HTTPException(
+                        status_code=503,
+                        detail=(
+                            "Investments table is not yet installed in Supabase. "
+                            "Please apply migration 003_accounting_profit_model.sql in your Supabase SQL editor."
+                        ),
+                    )
+                else:
+                    raise HTTPException(status_code=500, detail=f"Failed to record investment: {e}")
 
-        if not response.data:
-            raise HTTPException(status_code=500, detail="Failed to create investment record")
+            if not response.data:
+                raise HTTPException(status_code=500, detail="Failed to create investment record")
 
-        record = response.data[0]
-        record["business_week"] = get_business_week(data.investment_date)
-        record["amount"] = Decimal(str(record.get("amount") or "0.00"))
-        invalidate_dashboard_cache()
-        return record
+            record = response.data[0]
+            record["business_week"] = get_business_week(data.investment_date)
+            record["amount"] = Decimal(str(record.get("amount") or "0.00"))
+            invalidate_dashboard_cache()
+            return record
 
     def get_summary(self) -> dict:
         """

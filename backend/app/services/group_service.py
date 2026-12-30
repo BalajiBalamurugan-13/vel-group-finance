@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from supabase import Client
 
 from app.core.business_week import get_business_week
+from app.core.cash_guard import cash_ledger_lock
 from app.core.finance_calc import (
     calculate_repayment_schedule,
     get_effective_weekly_installment,
@@ -142,7 +143,7 @@ class GroupService:
                     _fetch_all_group_rows,
                     self.db,
                     "collections",
-                    "id, group_id, amount_paid, payment_status",
+                    "id, group_id, loan_cycle_id, amount_paid, payment_status",
                     lambda q: q.eq("payment_status", "Paid"),
                 )
                 f_ov = executor.submit(load_overrides, self.db)
@@ -187,6 +188,7 @@ class GroupService:
                 return groups
             overrides = load_overrides(self.db)
             group_ids = [str(g["id"]) for g in groups if g.get("id")]
+            c_rows = []
             if group_ids:
                 for idx in range(0, len(group_ids), 200):
                     chunk = group_ids[idx : idx + 200]
@@ -201,13 +203,14 @@ class GroupService:
                         if gid:
                             counts_map[gid] = counts_map.get(gid, 0) + 1
 
-                    c_rows = _fetch_all_group_rows(
+                    c_chunk = _fetch_all_group_rows(
                         self.db,
                         "collections",
-                        "id, group_id, amount_paid, payment_status",
+                        "id, group_id, loan_cycle_id, amount_paid, payment_status",
                         lambda q, c=chunk: q.in_("group_id", c).eq("payment_status", "Paid"),
                     )
-                    for row in c_rows:
+                    c_rows.extend(c_chunk)
+                    for row in c_chunk:
                         if row.get("payment_status") not in (None, "Paid"):
                             continue
                         gid = str(row.get("group_id") or "")
@@ -217,12 +220,108 @@ class GroupService:
 
         groups.sort(key=lambda g: (str(g.get("created_at") or ""), str(g.get("id") or "")))
 
+        # Overlay active/current round metadata when group_rounds exists (keeps Round 1 immutable)
+        # FAIL CLOSED if a renewed group (current_round_number > 1) cannot load its current round!
+        rounds_by_id: dict[str, dict] = {}
+        current_round_ids = sorted({str(g["current_round_id"]) for g in groups if g.get("current_round_id")})
+        has_renewed = any(int(g.get("current_round_number") or 1) > 1 for g in groups)
+        if current_round_ids:
+            try:
+                for idx in range(0, len(current_round_ids), 200):
+                    chunk = current_round_ids[idx : idx + 200]
+                    r_rows = _fetch_all_group_rows(
+                        self.db,
+                        "group_rounds",
+                        "id, group_id, round_number, status, scheme_id, weekly_installment, start_date, funding_source, recycled_sub_type, owner_investment_amount, scheme:schemes(*)",
+                        lambda q, c=chunk: q.in_("id", c),
+                    )
+                    for rr in r_rows:
+                        if isinstance(rr, dict) and rr.get("id"):
+                            rounds_by_id[str(rr["id"])] = rr
+            except Exception as e:
+                if has_renewed:
+                    logger.error("Failed to load current group_rounds metadata for renewed group(s): %s", e)
+                    raise HTTPException(
+                        status_code=500,
+                        detail="Cannot load current round metadata for renewed group(s). Refusing to fall back to Round 1 terms.",
+                    )
+                logger.debug("group_rounds overlay skipped: %s", e)
+
+        # Compute current_round_collected strictly from collections whose loan_cycle.round_id == group.current_round_id
+        current_round_collected_map: dict[str, Decimal] = {}
+        if has_renewed and current_round_ids:
+            try:
+                renewed_gids = [str(g["id"]) for g in groups if int(g.get("current_round_number") or 1) > 1]
+                renewed_curr_round_by_gid = {
+                    str(g["id"]): str(g.get("current_round_id") or "")
+                    for g in groups
+                    if int(g.get("current_round_number") or 1) > 1
+                }
+                curr_cycle_ids_by_gid: dict[str, set[str]] = {}
+                for idx in range(0, len(renewed_gids), 200):
+                    chunk = renewed_gids[idx : idx + 200]
+                    lc_rows = _fetch_all_group_rows(
+                        self.db,
+                        "loan_cycles",
+                        "id, group_id, round_id",
+                        lambda q, c=chunk: q.in_("group_id", c),
+                    )
+                    for lc in lc_rows:
+                        gid = str(lc.get("group_id") or "")
+                        if gid and str(lc.get("round_id") or "") == renewed_curr_round_by_gid.get(gid):
+                            curr_cycle_ids_by_gid.setdefault(gid, set()).add(str(lc["id"]))
+                for row in c_rows:
+                    if row.get("payment_status") not in (None, "Paid"):
+                        continue
+                    gid = str(row.get("group_id") or "")
+                    if gid in curr_cycle_ids_by_gid:
+                        cid = str(row.get("loan_cycle_id") or "")
+                        if cid in curr_cycle_ids_by_gid[gid]:
+                            current_round_collected_map[gid] = (
+                                current_round_collected_map.get(gid, Decimal("0.00"))
+                                + Decimal(str(row.get("amount_paid") or "0.00"))
+                            )
+            except Exception as e:
+                logger.error("Failed to compute current_round_collected for renewed group(s): %s", e)
+                raise HTTPException(
+                    status_code=500,
+                    detail="Cannot compute current round collections for renewed group(s).",
+                )
+
         for g in groups:
             gid = str(g.get("id") or "")
+            cr_id = str(g.get("current_round_id") or "")
+            is_renewed = int(g.get("current_round_number") or 1) > 1
+            if cr_id and cr_id in rounds_by_id:
+                rnd = rounds_by_id[cr_id]
+                g["current_round_number"] = int(rnd.get("round_number") or g.get("current_round_number") or 1)
+                if rnd.get("scheme"):
+                    g["scheme"] = rnd["scheme"]
+                if rnd.get("scheme_id"):
+                    g["scheme_id"] = rnd["scheme_id"]
+                if rnd.get("start_date"):
+                    g["start_date"] = rnd["start_date"]
+                if rnd.get("weekly_installment") is not None:
+                    g["weekly_installment"] = rnd["weekly_installment"]
+                if rnd.get("funding_source"):
+                    g["funding_source"] = rnd["funding_source"]
+                if rnd.get("recycled_sub_type"):
+                    g["recycled_sub_type"] = rnd["recycled_sub_type"]
+                if rnd.get("owner_investment_amount") is not None:
+                    g["owner_investment_amount"] = rnd["owner_investment_amount"]
+            elif is_renewed:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Renewed group '{g.get('group_code') or gid}' is missing current round metadata.",
+                )
+            lifetime = collected_map.get(gid, Decimal("0.00")) if group_ids else Decimal("0.00")
+            curr_col = current_round_collected_map.get(gid, Decimal("0.00")) if is_renewed else lifetime
+            g["lifetime_collected"] = lifetime
+            g["current_round_collected"] = curr_col
             self._enrich_dynamic_fields(
                 g,
                 member_count=counts_map.get(gid, 0) if group_ids else None,
-                total_collected=collected_map.get(gid, Decimal("0.00")) if group_ids else Decimal("0.00"),
+                total_collected=curr_col,
                 overrides=overrides,
             )
 
@@ -230,8 +329,9 @@ class GroupService:
 
     def get_group_by_id(self, group_id: UUID) -> dict:
         """
-        Get a single group by ID with joined scheme and computed stats
-        (including cumulative `total_collected`).
+        Get a single group by ID with current-round overlay and separate
+        `current_round_collected` vs `lifetime_collected`. Fails closed if a
+        renewed group's current round metadata cannot be loaded.
         """
         response = (
             self.db.table("groups")
@@ -244,18 +344,76 @@ class GroupService:
 
         group = response.data[0]
         gid = str(group["id"])
+        is_renewed = int(group.get("current_round_number") or 1) > 1
+        cr_id = str(group.get("current_round_id") or "")
+
+        if cr_id:
+            try:
+                r_res = (
+                    self.db.table("group_rounds")
+                    .select("*, scheme:schemes(*)")
+                    .eq("id", cr_id)
+                    .limit(1)
+                    .execute()
+                )
+                r_rows = r_res.data if isinstance(getattr(r_res, "data", None), list) else []
+                if r_rows and isinstance(r_rows[0], dict):
+                    rnd = r_rows[0]
+                    group["current_round_number"] = int(rnd.get("round_number") or group.get("current_round_number") or 1)
+                    if rnd.get("scheme"):
+                        group["scheme"] = rnd["scheme"]
+                    if rnd.get("scheme_id"):
+                        group["scheme_id"] = rnd["scheme_id"]
+                    if rnd.get("start_date"):
+                        group["start_date"] = rnd["start_date"]
+                    if rnd.get("weekly_installment") is not None:
+                        group["weekly_installment"] = rnd["weekly_installment"]
+                    if rnd.get("funding_source"):
+                        group["funding_source"] = rnd["funding_source"]
+                    if rnd.get("recycled_sub_type"):
+                        group["recycled_sub_type"] = rnd["recycled_sub_type"]
+                    if rnd.get("owner_investment_amount") is not None:
+                        group["owner_investment_amount"] = rnd["owner_investment_amount"]
+                elif is_renewed:
+                    raise HTTPException(status_code=500, detail="Current round metadata missing for renewed group.")
+            except HTTPException:
+                raise
+            except Exception as e:
+                if is_renewed:
+                    raise HTTPException(status_code=500, detail=f"Failed to load current round metadata for renewed group: {e}")
+
         c_rows = _fetch_all_group_rows(
             self.db,
             "collections",
-            "id, amount_paid, payment_status",
+            "id, loan_cycle_id, amount_paid, payment_status",
             lambda q: q.eq("group_id", gid).eq("payment_status", "Paid"),
         )
-        total_collected = sum(
+        lifetime = sum(
             (Decimal(str(r.get("amount_paid") or "0.00")) for r in c_rows if r.get("payment_status") in (None, "Paid")),
             Decimal("0.00"),
         )
+        curr_col = lifetime
+        if is_renewed and cr_id:
+            lc_rows = _fetch_all_group_rows(
+                self.db,
+                "loan_cycles",
+                "id, round_id",
+                lambda q: q.eq("group_id", gid).eq("round_id", cr_id),
+            )
+            curr_cids = {str(lc["id"]) for lc in lc_rows if isinstance(lc, dict) and lc.get("id")}
+            curr_col = sum(
+                (
+                    Decimal(str(r.get("amount_paid") or "0.00"))
+                    for r in c_rows
+                    if r.get("payment_status") in (None, "Paid") and str(r.get("loan_cycle_id") or "") in curr_cids
+                ),
+                Decimal("0.00"),
+            )
+
+        group["lifetime_collected"] = lifetime
+        group["current_round_collected"] = curr_col
         overrides = load_overrides(self.db)
-        self._enrich_dynamic_fields(group, total_collected=total_collected, overrides=overrides)
+        self._enrich_dynamic_fields(group, total_collected=curr_col, overrides=overrides)
         return group
 
     def create_group(self, data: GroupCreate) -> dict:
@@ -378,140 +536,296 @@ class GroupService:
         start_date_val: Optional[date],
     ) -> None:
         """
-        Synchronizes the linked investments record for a group.
-        If funding_source == 'Recycled Collections' and recycled_sub_type == 'Recycled + Owner Investment'
-        and owner_investment_amount > 0:
-            Inserts or updates the investments record linked to group_id.
-        Else:
-            Removes any existing investment linked to this group_id if owner cash is 0 or removed.
+        Synchronizes the linked investments record for a group's CURRENT round only.
+
+        SAFETY (Group Loan Renewal):
+        - NEVER overwrites or deletes an investment linked to a prior/Completed round
+          (protects historical records such as GRP-0015 ₹11,520 and GRP-0022 ₹8,520).
+        - When `current_round_number > 1` or the group is Completed/Closed, generic
+          group metadata edits do NOT touch investments — renewal investments are
+          created exclusively inside `renew_group_atomic()`.
         """
         owner_amt = Decimal(str(owner_investment_amount or "0.00"))
         fs = funding_source or "Recycled Collections"
         sub_type = recycled_sub_type or "Fully Recycled"
 
-        try:
-            existing = self.db.table("investments").select("id").eq("group_id", str(group_id)).execute()
-            existing_data = existing.data if isinstance(getattr(existing, "data", None), list) else []
-        except Exception:
-            existing_data = []
-
-        if fs == "Recycled Collections" and sub_type == "Recycled + Owner Investment" and owner_amt > Decimal("0.00"):
-            inv_date = start_date_val or date.today()
-            if get_business_week(inv_date) == 1 or inv_date <= date(2026, 8, 15):
-                inv_type = "Initial"
-            else:
-                inv_type = "Additional"
-
-            inv_payload = {
-                "investment_type": inv_type,
-                "amount": float(owner_amt),
-                "investment_date": inv_date.isoformat(),
-                "description": f"Owner cash added for group {group_name} (Recycled + Owner Investment)",
-                "group_id": str(group_id),
-            }
-
+        with cash_ledger_lock:
+            # Inspect group's round state; never mutate historical/renewed round investments here
+            current_round_id: Optional[str] = None
             try:
-                if existing_data:
-                    self.db.table("investments").update(inv_payload).eq("id", existing_data[0]["id"]).execute()
-                else:
-                    self.db.table("investments").insert(inv_payload).execute()
-            except Exception as e:
-                logger.warning("Could not sync investment record for group %s: %s", group_id, e)
-        elif fs == "Additional Investment":
-            # Additional Investment group: calculate net capital from active members and group scheme
-            try:
-                g_res = (
+                g_meta_res = (
                     self.db.table("groups")
-                    .select("scheme:schemes(loan_amount, note_cost), members(id, status)")
+                    .select("status, current_round_id, current_round_number")
                     .eq("id", str(group_id))
                     .execute()
                 )
-                g_data = g_res.data[0] if (g_res and g_res.data) else {}
-                scheme = g_data.get("scheme") or {}
-                la = Decimal(str(scheme.get("loan_amount") or "10000.00"))
-                nc = Decimal(str(scheme.get("note_cost") or "100.00"))
-                net_given = la - nc
-                mems = [m for m in (g_data.get("members") or []) if m.get("status") != "Closed"]
-                amt = net_given * Decimal(len(mems))
+                g_meta_rows = g_meta_res.data if isinstance(getattr(g_meta_res, "data", None), list) else []
+                if g_meta_rows and isinstance(g_meta_rows[0], dict):
+                    g_meta = g_meta_rows[0]
+                    current_round_id = str(g_meta["current_round_id"]) if g_meta.get("current_round_id") else None
+                    if int(g_meta.get("current_round_number") or 1) > 1:
+                        logger.info("Skipping _sync_group_investment for renewed group %s (managed by renewal RPC).", group_id)
+                        return
+                    if g_meta.get("status") in ("Completed", "Closed"):
+                        logger.info("Skipping _sync_group_investment for %s group %s to protect historical investments.", g_meta.get("status"), group_id)
+                        return
             except Exception:
-                amt = Decimal("0.00")
+                # Pre-migration / minimal unit-test mocks may not expose current_round_id/current_round_number
+                pass
 
-            if amt > Decimal("0.00"):
+            try:
+                q = self.db.table("investments").select("id, round_id").eq("group_id", str(group_id))
+                existing = q.execute()
+                raw_existing = existing.data if isinstance(getattr(existing, "data", None), list) else []
+                if current_round_id:
+                    # Strictly scope to the active current round; never touch other rounds
+                    existing_data = [
+                        r for r in raw_existing
+                        if isinstance(r, dict) and (r.get("round_id") is None or str(r.get("round_id")) == current_round_id)
+                    ]
+                else:
+                    existing_data = raw_existing
+            except Exception:
+                try:
+                    existing = self.db.table("investments").select("id").eq("group_id", str(group_id)).execute()
+                    existing_data = existing.data if isinstance(getattr(existing, "data", None), list) else []
+                except Exception:
+                    existing_data = []
+
+            if fs == "Recycled Collections" and sub_type == "Recycled + Owner Investment" and owner_amt > Decimal("0.00"):
                 inv_date = start_date_val or date.today()
+                if get_business_week(inv_date) == 1 or inv_date <= date(2026, 8, 15):
+                    inv_type = "Initial"
+                else:
+                    inv_type = "Additional"
+
                 inv_payload = {
-                    "investment_type": "Additional",
-                    "amount": float(amt),
+                    "investment_type": inv_type,
+                    "amount": float(owner_amt),
                     "investment_date": inv_date.isoformat(),
-                    "description": f"Capital deployed for group {group_name} (Additional Investment)",
+                    "description": f"Owner cash added for group {group_name} (Recycled + Owner Investment)",
                     "group_id": str(group_id),
                 }
+
                 try:
-                    if not existing_data:
+                    if existing_data:
+                        self.db.table("investments").update(inv_payload).eq("id", existing_data[0]["id"]).execute()
+                    else:
                         self.db.table("investments").insert(inv_payload).execute()
                 except Exception as e:
-                    logger.warning("Could not sync investment record for additional group %s: %s", group_id, e)
-        else:
-            if existing_data:
+                    logger.warning("Could not sync investment record for group %s: %s", group_id, e)
+            elif fs == "Additional Investment":
+                # Additional Investment group: calculate net capital from active members and group scheme
                 try:
-                    self.db.table("investments").delete().eq("id", existing_data[0]["id"]).execute()
-                except Exception as e:
-                    logger.warning("Could not remove linked investment for group %s: %s", group_id, e)
+                    g_res = (
+                        self.db.table("groups")
+                        .select("scheme:schemes(loan_amount, note_cost), members(id, status)")
+                        .eq("id", str(group_id))
+                        .execute()
+                    )
+                    g_data = g_res.data[0] if (g_res and g_res.data) else {}
+                    scheme = g_data.get("scheme") or {}
+                    la = Decimal(str(scheme.get("loan_amount") or "10000.00"))
+                    nc = Decimal(str(scheme.get("note_cost") or "100.00"))
+                    net_given = la - nc
+                    mems = [m for m in (g_data.get("members") or []) if m.get("status") != "Closed"]
+                    amt = net_given * Decimal(len(mems))
+                except Exception:
+                    amt = Decimal("0.00")
+
+                if amt > Decimal("0.00"):
+                    inv_date = start_date_val or date.today()
+                    inv_payload = {
+                        "investment_type": "Additional",
+                        "amount": float(amt),
+                        "investment_date": inv_date.isoformat(),
+                        "description": f"Capital deployed for group {group_name} (Additional Investment)",
+                        "group_id": str(group_id),
+                    }
+                    try:
+                        if not existing_data:
+                            self.db.table("investments").insert(inv_payload).execute()
+                    except Exception as e:
+                        logger.warning("Could not sync investment record for additional group %s: %s", group_id, e)
+            else:
+                if existing_data:
+                    try:
+                        self.db.table("investments").delete().eq("id", existing_data[0]["id"]).execute()
+                    except Exception as e:
+                        logger.warning("Could not remove linked investment for group %s: %s", group_id, e)
+
+    def _resolve_active_round_context(self, group: dict) -> tuple[Optional[str], Optional[dict], Optional[Decimal], Optional[date]]:
+        """
+        Resolves (round_id, scheme, effective_weekly_installment, start_date) from
+        the group's current active round when group_rounds metadata exists.
+        Fails closed (HTTP 500) if a renewed group (current_round_number > 1) is
+        missing its current round record.
+        """
+        curr_round_id = str(group["current_round_id"]) if group.get("current_round_id") else None
+        is_renewed = int(group.get("current_round_number") or 1) > 1
+        scheme = group.get("scheme")
+        eff_inst = (
+            Decimal(str(group["weekly_installment"]))
+            if group.get("weekly_installment") is not None
+            else (Decimal(str(scheme["weekly_installment"])) if scheme and scheme.get("weekly_installment") is not None else None)
+        )
+        raw_start = group.get("start_date")
+        start_d = date.fromisoformat(str(raw_start)[:10]) if raw_start else None
+
+        if curr_round_id:
+            try:
+                r_res = (
+                    self.db.table("group_rounds")
+                    .select("id, round_number, status, scheme_id, weekly_installment, start_date, scheme:schemes(*)")
+                    .eq("id", curr_round_id)
+                    .limit(1)
+                    .execute()
+                )
+                r_rows = r_res.data if isinstance(getattr(r_res, "data", None), list) else []
+                if r_rows and isinstance(r_rows[0], dict):
+                    rnd = r_rows[0]
+                    if rnd.get("scheme"):
+                        scheme = rnd["scheme"]
+                    if rnd.get("weekly_installment") is not None:
+                        eff_inst = Decimal(str(rnd["weekly_installment"]))
+                    if rnd.get("start_date"):
+                        start_d = date.fromisoformat(str(rnd["start_date"])[:10])
+                elif is_renewed:
+                    raise HTTPException(status_code=500, detail="Current round metadata missing for renewed group.")
+            except HTTPException:
+                raise
+            except Exception as e:
+                if is_renewed:
+                    raise HTTPException(status_code=500, detail=f"Failed to load current round metadata for renewed group: {e}")
+        elif is_renewed:
+            raise HTTPException(status_code=500, detail="Renewed group is missing current_round_id.")
+
+        return curr_round_id, scheme, eff_inst, start_d
+
+    def _sync_current_round_record(
+        self,
+        group: dict,
+        updates: dict,
+        sync_active_cycle_installment: bool = False,
+    ) -> None:
+        """
+        Explicitly synchronizes Draft / Active current round metadata (and active
+        cycle weekly_installment when overridden). NEVER mutates Completed/Closed
+        rounds or Round 1 rows of renewed groups.
+        """
+        curr_rid = str(group.get("current_round_id") or "")
+        if not curr_rid:
+            return
+        rnd_payload: dict = {}
+        for k in ("status", "start_date", "weekly_installment", "funding_source", "recycled_sub_type", "owner_investment_amount"):
+            if k in updates and updates[k] is not None:
+                rnd_payload[k] = updates[k]
+        if not rnd_payload:
+            return
+        try:
+            r_res = (
+                self.db.table("group_rounds")
+                .select("id, round_number, status")
+                .eq("id", curr_rid)
+                .limit(1)
+                .execute()
+            )
+            r_rows = r_res.data if isinstance(getattr(r_res, "data", None), list) else []
+            if not r_rows or not isinstance(r_rows[0], dict):
+                return
+            rnd_row = r_rows[0]
+            if rnd_row.get("status") in ("Completed", "Closed"):
+                return
+            self.db.table("group_rounds").update(rnd_payload).eq("id", curr_rid).execute()
+            if sync_active_cycle_installment and "weekly_installment" in rnd_payload:
+                self.db.table("loan_cycles").update(
+                    {"weekly_installment": float(rnd_payload["weekly_installment"])}
+                ).eq("group_id", str(group["id"])).eq("round_id", curr_rid).eq("status", "Active").execute()
+        except Exception as e:
+            logger.error("Failed to synchronize current group_rounds %s: %s", curr_rid, e)
+            if int(group.get("current_round_number") or 1) > 1:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Failed to synchronize active round metadata: {e}",
+                )
 
     def _ensure_active_members_have_cycles(self, group_id: str, group: dict) -> None:
         """
         Self-healing check: If this group is Active, ensures every Active member
-        has a loan cycle and loan transaction.
+        has a loan cycle and loan transaction for the CURRENT round.
         """
         if group.get("status") != "Active":
             return
 
-        scheme = group.get("scheme")
-        if not scheme:
-            return
-
-        try:
-            m_res = self.db.table("members").select("id, member_name").eq("group_id", str(group_id)).eq("status", "Active").execute()
-            active_members = m_res.data or []
-            if not active_members:
+        with cash_ledger_lock:
+            curr_round_id, scheme, eff_inst, resolved_start = self._resolve_active_round_context(group)
+            if not scheme:
                 return
 
-            c_res = self.db.table("loan_cycles").select("member_id").eq("group_id", str(group_id)).execute()
-            cycled_mids = {str(r["member_id"]) for r in (c_res.data or [])}
+            try:
+                m_res = (
+                    self.db.table("members")
+                    .select("id, member_name, customer_id, joined_week, joined_date")
+                    .eq("group_id", str(group_id))
+                    .eq("status", "Active")
+                    .execute()
+                )
+                active_members = m_res.data or []
+                if not active_members:
+                    return
 
-            loan_amount = Decimal(str(scheme["loan_amount"]))
-            note_cost = Decimal(str(scheme.get("note_cost", "0.00")))
-            cash_given = loan_amount - note_cost
-
-            raw_start = group.get("start_date")
-            start_d = date.fromisoformat(str(raw_start)[:10]) if raw_start else date.today()
-
-            for m in active_members:
-                mid = str(m["id"])
-                if mid not in cycled_mids:
-                    logger.info("Auto-healing missing loan cycle for member %s in group %s", mid, group_id)
-                    c_insert = {
-                        "member_id": mid,
-                        "group_id": str(group_id),
-                        "scheme_id": scheme["id"],
-                        "cycle_number": 1,
-                        "start_date": start_d.isoformat(),
-                        "status": "Active",
+                c_res = self.db.table("loan_cycles").select("member_id, round_id, status").eq("group_id", str(group_id)).execute()
+                if curr_round_id:
+                    cycled_mids = {
+                        str(r["member_id"])
+                        for r in (c_res.data or [])
+                        if str(r.get("round_id") or "") == curr_round_id or r.get("status") == "Active"
                     }
-                    c_res_new = self.db.table("loan_cycles").insert(c_insert).execute()
-                    if c_res_new.data:
-                        new_cycle_id = c_res_new.data[0]["id"]
-                        tx_insert = {
-                            "loan_cycle_id": new_cycle_id,
+                else:
+                    cycled_mids = {str(r["member_id"]) for r in (c_res.data or [])}
+
+                loan_amount = Decimal(str(scheme["loan_amount"]))
+                note_cost = Decimal(str(scheme.get("note_cost", "0.00")))
+                cash_given = loan_amount - note_cost
+                start_d = resolved_start or date.today()
+                cycle_inst = eff_inst if eff_inst is not None else Decimal(str(scheme.get("weekly_installment") or "0.00"))
+
+                for m in active_members:
+                    mid = str(m["id"])
+                    if mid not in cycled_mids:
+                        logger.info("Auto-healing missing loan cycle for member %s in group %s", mid, group_id)
+                        c_insert = {
                             "member_id": mid,
-                            "loan_amount": float(loan_amount),
-                            "note_cost": float(note_cost),
-                            "cash_given": float(cash_given),
-                            "disbursement_date": start_d.isoformat(),
+                            "group_id": str(group_id),
+                            "scheme_id": scheme["id"],
+                            "cycle_number": 1,
+                            "start_date": start_d.isoformat(),
+                            "status": "Active",
                         }
-                        self.db.table("loan_transactions").insert(tx_insert).execute()
-                        cycled_mids.add(mid)
-        except Exception as e:
-            logger.warning("Error during active members loan cycle reconciliation: %s", e)
+                        if curr_round_id:
+                            c_insert["round_id"] = curr_round_id
+                        if m.get("customer_id"):
+                            c_insert["customer_id"] = m["customer_id"]
+                        if cycle_inst > Decimal("0.00"):
+                            c_insert["weekly_installment"] = float(cycle_inst)
+                        c_insert["joined_week"] = int(m.get("joined_week") or 1)
+                        c_insert["joined_date"] = str(m.get("joined_date") or start_d.isoformat())[:10]
+
+                        c_res_new = self.db.table("loan_cycles").insert(c_insert).execute()
+                        if c_res_new.data:
+                            new_cycle_id = c_res_new.data[0]["id"]
+                            tx_insert = {
+                                "loan_cycle_id": new_cycle_id,
+                                "member_id": mid,
+                                "loan_amount": float(loan_amount),
+                                "note_cost": float(note_cost),
+                                "cash_given": float(cash_given),
+                                "disbursement_date": start_d.isoformat(),
+                            }
+                            self.db.table("loan_transactions").insert(tx_insert).execute()
+                            cycled_mids.add(mid)
+            except Exception as e:
+                logger.warning("Error during active members loan cycle reconciliation: %s", e)
 
     def update_group(self, group_id: UUID, data: GroupUpdate) -> dict:
         """
@@ -583,6 +897,18 @@ class GroupService:
 
         updated_group = response.data[0]
         updated_group["scheme"] = current_group.get("scheme")
+        if current_group.get("current_round_id") and not updated_group.get("current_round_id"):
+            updated_group["current_round_id"] = current_group["current_round_id"]
+        if current_group.get("current_round_number") is not None and updated_group.get("current_round_number") is None:
+            updated_group["current_round_number"] = current_group["current_round_number"]
+
+        # Synchronize Draft/Active current round metadata (never touches Completed/Closed rounds!)
+        self._sync_current_round_record(
+            updated_group,
+            update_dict,
+            sync_active_cycle_installment=("weekly_installment" in update_dict and eff_installment_override is not None),
+        )
+
         self._enrich_dynamic_fields(updated_group)
         if eff_installment_override:
             updated_group["weekly_installment"] = eff_installment_override
@@ -629,21 +955,35 @@ class GroupService:
                 detail=f"Invalid status transition from '{current_status}' to '{new_status}'.",
             )
 
-        response = (
-            self.db.table("groups")
-            .update({"status": new_status})
-            .eq("id", str(group_id))
-            .execute()
-        )
-        if not response.data:
-            raise HTTPException(status_code=500, detail="Failed to update group status")
+        with cash_ledger_lock:
+            response = (
+                self.db.table("groups")
+                .update({"status": new_status})
+                .eq("id", str(group_id))
+                .execute()
+            )
+            if not response.data:
+                raise HTTPException(status_code=500, detail="Failed to update group status")
 
-        updated_group = response.data[0]
-        updated_group["scheme"] = current_group.get("scheme")
+            updated_group = response.data[0]
+            updated_group["scheme"] = current_group.get("scheme")
+            if current_group.get("current_round_id") and not updated_group.get("current_round_id"):
+                updated_group["current_round_id"] = current_group["current_round_id"]
+            if current_group.get("current_round_number") is not None and updated_group.get("current_round_number") is None:
+                updated_group["current_round_number"] = current_group["current_round_number"]
 
-        # On Draft -> Active: create missing loan cycles and disbursement transactions
-        if current_status == "Draft" and new_status == "Active":
-            self._disburse_loans_for_draft_members(group_id, current_group)
+            # On Draft -> Active: synchronize current round record & disburse loans
+            if current_status == "Draft" and new_status == "Active":
+                self._sync_current_round_record(
+                    updated_group,
+                    {
+                        "status": "Active",
+                        "start_date": updated_group.get("start_date") or current_group.get("start_date") or date.today().isoformat(),
+                        "weekly_installment": float(current_group["weekly_installment"]) if current_group.get("weekly_installment") is not None else None,
+                    },
+                    sync_active_cycle_installment=False,
+                )
+                self._disburse_loans_for_draft_members(group_id, {**current_group, **updated_group, "scheme": current_group.get("scheme")})
 
         self._enrich_dynamic_fields(updated_group)
         invalidate_dashboard_cache()
@@ -657,7 +997,7 @@ class GroupService:
 
         For every Active member in this group that does NOT yet have a loan cycle,
         creates:
-          - loan_cycles row  (cycle_number=1, status=Active)
+          - loan_cycles row  (cycle_number=1, round_id, weekly_installment, status=Active)
           - loan_transactions row  (loan_amount, note_cost, cash_given per scheme)
 
         Members who already have a cycle (e.g. group was partially activated
@@ -667,97 +1007,98 @@ class GroupService:
         to the loan being handed to each member.  No Cash In records are created
         here.  The collector must record payment collections separately.
         """
-        scheme = group.get("scheme")
-        if not scheme:
-            logger.warning(
-                "Group %s has no scheme; skipping loan disbursement on activation.", group_id
-            )
-            return
-
-        loan_amount = Decimal(str(scheme["loan_amount"]))
-        note_cost = Decimal(str(scheme.get("note_cost", "0.00")))
-        cash_given = loan_amount - note_cost
-
-        # Use group start_date as disbursement date; fall back to today
-        raw_start = group.get("start_date")
-        if raw_start:
-            disbursement_date = (
-                date.fromisoformat(raw_start)
-                if isinstance(raw_start, str)
-                else raw_start
-            )
-        else:
-            disbursement_date = date.today()
-
-        # Fetch all Active members of this group
-        members_res = (
-            self.db.table("members")
-            .select("id, member_name")
-            .eq("group_id", str(group_id))
-            .eq("status", "Active")
-            .execute()
-        )
-        members = members_res.data or []
-        if not members:
-            return
-
-        # Fetch existing loan cycles for this group to avoid double-disbursement
-        existing_cycles_res = (
-            self.db.table("loan_cycles")
-            .select("member_id")
-            .eq("group_id", str(group_id))
-            .execute()
-        )
-        already_cycled = {
-            str(row["member_id"]) for row in (existing_cycles_res.data or [])
-        }
-
-        for member in members:
-            member_id = str(member["id"])
-            if member_id in already_cycled:
-                logger.info(
-                    "Member %s already has a loan cycle; skipping on group activation.",
-                    member_id,
+        with cash_ledger_lock:
+            curr_round_id, scheme, eff_inst, resolved_start = self._resolve_active_round_context(group)
+            if not scheme:
+                logger.warning(
+                    "Group %s has no scheme; skipping loan disbursement on activation.", group_id
                 )
-                continue
+                return
 
-            # Create Loan Cycle
-            cycle_insert = {
-                "member_id": member_id,
-                "group_id": str(group_id),
-                "scheme_id": scheme["id"],
-                "cycle_number": 1,
-                "start_date": disbursement_date.isoformat(),
-                "status": "Active",
+            loan_amount = Decimal(str(scheme["loan_amount"]))
+            note_cost = Decimal(str(scheme.get("note_cost", "0.00")))
+            cash_given = loan_amount - note_cost
+            disbursement_date = resolved_start or date.today()
+            cycle_inst = eff_inst if eff_inst is not None else Decimal(str(scheme.get("weekly_installment") or "0.00"))
+
+            # Fetch all Active members of this group
+            members_res = (
+                self.db.table("members")
+                .select("id, member_name, customer_id, joined_week, joined_date")
+                .eq("group_id", str(group_id))
+                .eq("status", "Active")
+                .execute()
+            )
+            members = members_res.data or []
+            if not members:
+                return
+
+            # Fetch existing loan cycles for this group to avoid double-disbursement
+            existing_cycles_res = (
+                self.db.table("loan_cycles")
+                .select("member_id")
+                .eq("group_id", str(group_id))
+                .execute()
+            )
+            already_cycled = {
+                str(row["member_id"]) for row in (existing_cycles_res.data or [])
             }
-            cycle_res = self.db.table("loan_cycles").insert(cycle_insert).execute()
-            if not cycle_res.data:
-                logger.error(
-                    "Failed to create loan cycle for member %s during group activation.",
-                    member_id,
-                )
-                continue
 
-            cycle = cycle_res.data[0]
+            for member in members:
+                member_id = str(member["id"])
+                if member_id in already_cycled:
+                    logger.info(
+                        "Member %s already has a loan cycle; skipping on group activation.",
+                        member_id,
+                    )
+                    continue
 
-            # Create Loan Transaction (Cash Out - Immutable)
-            tx_insert = {
-                "loan_cycle_id": cycle["id"],
-                "member_id": member_id,
-                "loan_amount": float(loan_amount),
-                "note_cost": float(note_cost),
-                "cash_given": float(cash_given),
-                "disbursement_date": disbursement_date.isoformat(),
-                "remarks": f"Loan disbursement on group activation for {member.get('member_name', '')}",
-            }
-            tx_res = (
-                self.db.table("loan_transactions").insert(tx_insert).execute()
-            )
-            if not tx_res.data:
-                logger.error(
-                    "Failed to create loan transaction for member %s during group activation.",
-                    member_id,
+                # Create Loan Cycle with current round & effective installment metadata
+                cycle_insert = {
+                    "member_id": member_id,
+                    "group_id": str(group_id),
+                    "scheme_id": scheme["id"],
+                    "cycle_number": 1,
+                    "start_date": disbursement_date.isoformat(),
+                    "status": "Active",
+                }
+                if curr_round_id:
+                    cycle_insert["round_id"] = curr_round_id
+                if member.get("customer_id"):
+                    cycle_insert["customer_id"] = member["customer_id"]
+                if cycle_inst > Decimal("0.00"):
+                    cycle_insert["weekly_installment"] = float(cycle_inst)
+                cycle_insert["joined_week"] = int(member.get("joined_week") or 1)
+                cycle_insert["joined_date"] = str(member.get("joined_date") or disbursement_date.isoformat())[:10]
+
+                cycle_res = self.db.table("loan_cycles").insert(cycle_insert).execute()
+                if not cycle_res.data:
+                    logger.error(
+                        "Failed to create loan cycle for member %s during group activation.",
+                        member_id,
+                    )
+                    continue
+
+                cycle = cycle_res.data[0]
+
+                # Create Loan Transaction (Cash Out - Immutable)
+                tx_insert = {
+                    "loan_cycle_id": cycle["id"],
+                    "member_id": member_id,
+                    "loan_amount": float(loan_amount),
+                    "note_cost": float(note_cost),
+                    "cash_given": float(cash_given),
+                    "disbursement_date": disbursement_date.isoformat(),
+                    "remarks": f"Loan disbursement on group activation for {member.get('member_name', '')}",
+                }
+                tx_res = (
+                    self.db.table("loan_transactions").insert(tx_insert).execute()
                 )
+                if not tx_res.data:
+                    logger.error(
+                        "Failed to create loan transaction for member %s during group activation.",
+                        member_id,
+                    )
 
     def _enrich_dynamic_fields(
         self,
@@ -853,7 +1194,11 @@ def _fetch_all_group_rows(db: Client, table_name: str, select: str, apply_filter
     return rows
 
 
-def sync_group_completion_status(db: Client, group_id: Optional[str | UUID]) -> dict:
+def sync_group_completion_status(
+    db: Client,
+    group_id: Optional[str | UUID],
+    completion_date: Optional[date] = None,
+) -> dict:
     """
     Single authoritative Requirement 5 group lifecycle synchronizer.
 
@@ -889,7 +1234,7 @@ def sync_group_completion_status(db: Client, group_id: Optional[str | UUID]) -> 
     try:
         g_res = (
             db.table("groups")
-            .select("id, group_code, status, weekly_installment, scheme_id, scheme:schemes(id, loan_amount, weekly_installment, total_weeks)")
+            .select("*, scheme:schemes(id, loan_amount, weekly_installment, total_weeks)")
             .eq("id", gid)
             .execute()
         )
@@ -1053,7 +1398,27 @@ def sync_group_completion_status(db: Client, group_id: Optional[str | UUID]) -> 
             if getattr(upd_res, "data", None):
                 result["new_status"] = target_status
                 result["changed"] = True
+                # Keep current group_rounds row synchronized on Active <-> Completed (incl. end_date!)
+                round_sync_err: Optional[Exception] = None
+                try:
+                    curr_rid = group.get("current_round_id")
+                    if curr_rid:
+                        rnd_upd: dict = {"status": target_status}
+                        if target_status == "Completed":
+                            rnd_upd["end_date"] = (completion_date or date.today()).isoformat()
+                        elif target_status == "Active":
+                            rnd_upd["end_date"] = None
+                        db.table("group_rounds").update(rnd_upd).eq("id", str(curr_rid)).execute()
+                except Exception as rnd_err:
+                    logger.error("Failed to sync group_rounds status for %s: %s", gid, rnd_err)
+                    if int(group.get("current_round_number") or 1) > 1:
+                        round_sync_err = rnd_err
                 invalidate_dashboard_cache()
+                if round_sync_err is not None:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Failed to synchronize renewed round status for group {group.get('group_code') or gid}: {round_sync_err}",
+                    )
                 logger.info(
                     "Group lifecycle auto-sync: group=%s %s -> %s (cycles=%d, owing=%d)",
                     group.get("group_code") or gid,
@@ -1069,6 +1434,8 @@ def sync_group_completion_status(db: Client, group_id: Optional[str | UUID]) -> 
                 current_status,
                 ", ".join(result["flagged_issues"]),
             )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.warning("Failed to sync group completion status for group %s: %s", gid, e)
 

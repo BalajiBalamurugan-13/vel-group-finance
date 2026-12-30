@@ -24,6 +24,7 @@ from fastapi import HTTPException
 from supabase import Client
 
 from app.core.business_week import get_ist_today
+from app.core.cash_guard import cash_ledger_lock
 from app.schemas.expense import ExpenseCreate, ExpenseUpdate, is_lender_repayment_category
 
 logger = logging.getLogger(__name__)
@@ -171,49 +172,66 @@ class ExpenseService:
     def add_expense(self, data: ExpenseCreate) -> dict:
         """
         Adds a new expense or lender repayment withdrawal.
+        Serialized via cash_ledger_lock matching Migration 011's DB advisory lock.
         Invalidates dashboard cache so Available Cash updates immediately.
         """
-        expense_id = str(uuid4())
-        now_iso = datetime.now(timezone.utc).isoformat()
-        date_str = data.date.isoformat() if hasattr(data.date, "isoformat") else str(data.date)[:10]
-        category = (data.category or "General").strip() or "General"
+        with cash_ledger_lock:
+            expense_id = str(uuid4())
+            now_iso = datetime.now(timezone.utc).isoformat()
+            date_str = data.date.isoformat() if hasattr(data.date, "isoformat") else str(data.date)[:10]
+            category = (data.category or "General").strip() or "General"
 
-        record = {
-            "id": expense_id,
-            "amount": float(data.amount),
-            "note": data.note.strip(),
-            "date": date_str,
-            "category": category,
-            "created_at": now_iso,
-        }
-
-        saved_via_table = False
-        try:
-            res = self.db.table("expenses").insert({
+            record = {
                 "id": expense_id,
                 "amount": float(data.amount),
                 "note": data.note.strip(),
                 "date": date_str,
                 "category": category,
                 "created_at": now_iso,
-            }).execute()
-            if res.data:
-                saved_via_table = True
-        except Exception as e:
-            if is_missing_expenses_table_error(e):
-                logger.info("public.expenses table missing; saving expense to settings['%s'].", SETTINGS_KEY_EXPENSES)
-            else:
-                logger.error("Failed to insert expense into expenses table: %s", e)
-                raise
+            }
 
-        if not saved_via_table:
-            expenses = self._load_expenses_from_settings()
-            expenses.insert(0, record)
-            self._save_expenses_to_settings(expenses)
+            # Prefer Migration 011 atomic RPC under global cash lock (eliminates multi-worker
+            # JSON read-modify-write lost updates on settings['business_expenses']!).
+            try:
+                rpc_res = self.db.rpc(
+                    "mutate_business_expense_atomic",
+                    {"p_op": "insert", "p_expense_id": expense_id, "p_payload": record},
+                ).execute()
+                if isinstance(getattr(rpc_res, "data", None), dict) and rpc_res.data.get("ok"):
+                    _invalidate_dashboard_cache()
+                    logger.info("Added expense atomically: category=%s, amount=%s", category, record["amount"])
+                    return record
+            except Exception as rpc_err:
+                if "pgrst202" not in str(rpc_err).lower() and "does not exist" not in str(rpc_err).lower() and "could not find" not in str(rpc_err).lower():
+                    raise
 
-        _invalidate_dashboard_cache()
-        logger.info("Added expense: category=%s, amount=%s", category, record["amount"])
-        return record
+            saved_via_table = False
+            try:
+                res = self.db.table("expenses").insert({
+                    "id": expense_id,
+                    "amount": float(data.amount),
+                    "note": data.note.strip(),
+                    "date": date_str,
+                    "category": category,
+                    "created_at": now_iso,
+                }).execute()
+                if res.data:
+                    saved_via_table = True
+            except Exception as e:
+                if is_missing_expenses_table_error(e):
+                    logger.info("public.expenses table missing; saving expense to settings['%s'].", SETTINGS_KEY_EXPENSES)
+                else:
+                    logger.error("Failed to insert expense into expenses table: %s", e)
+                    raise
+
+            if not saved_via_table:
+                expenses = self._load_expenses_from_settings()
+                expenses.insert(0, record)
+                self._save_expenses_to_settings(expenses)
+
+            _invalidate_dashboard_cache()
+            logger.info("Added expense: category=%s, amount=%s", category, record["amount"])
+            return record
 
     def get_expenses(
         self,
@@ -240,75 +258,109 @@ class ExpenseService:
 
     def delete_expense(self, expense_id: str) -> bool:
         """
-        Deletes an expense/withdrawal by ID.
+        Deletes an expense/withdrawal by ID and updates dashboard available cash.
+        Serialized via cash_ledger_lock matching Migration 011.
         Propagates non-missing-table database errors.
         """
-        deleted = False
-        try:
-            res = self.db.table("expenses").delete().eq("id", expense_id).execute()
-            if res.data:
+        with cash_ledger_lock:
+            try:
+                rpc_res = self.db.rpc(
+                    "mutate_business_expense_atomic",
+                    {"p_op": "delete", "p_expense_id": str(expense_id), "p_payload": {}},
+                ).execute()
+                if isinstance(getattr(rpc_res, "data", None), dict) and rpc_res.data.get("ok"):
+                    if rpc_res.data.get("deleted"):
+                        _invalidate_dashboard_cache()
+                    return bool(rpc_res.data.get("deleted"))
+            except Exception as rpc_err:
+                if "pgrst202" not in str(rpc_err).lower() and "does not exist" not in str(rpc_err).lower() and "could not find" not in str(rpc_err).lower():
+                    raise
+
+            deleted = False
+            try:
+                res = self.db.table("expenses").delete().eq("id", expense_id).execute()
+                if res.data:
+                    deleted = True
+            except Exception as e:
+                if not is_missing_expenses_table_error(e):
+                    logger.error("Failed to delete expense from expenses table: %s", e)
+                    raise
+
+            expenses = self._load_expenses_from_settings()
+            new_list = [e for e in expenses if str(e.get("id")) != str(expense_id)]
+            if len(new_list) < len(expenses):
+                self._save_expenses_to_settings(new_list)
                 deleted = True
-        except Exception as e:
-            if not is_missing_expenses_table_error(e):
-                logger.error("Failed to delete expense from expenses table: %s", e)
-                raise
 
-        expenses = self._load_expenses_from_settings()
-        new_list = [e for e in expenses if str(e.get("id")) != str(expense_id)]
-        if len(new_list) < len(expenses):
-            self._save_expenses_to_settings(new_list)
-            deleted = True
-
-        if deleted:
-            _invalidate_dashboard_cache()
-        return deleted
+            if deleted:
+                _invalidate_dashboard_cache()
+            return deleted
 
     def update_expense(self, expense_id: str, data: ExpenseUpdate) -> dict:
         """
         Updates an expense/withdrawal by ID and recalculates Available Cash.
+        Serialized via cash_ledger_lock matching Migration 011.
         Propagates non-missing-table database errors.
         """
-        update_fields: dict = {}
-        if data.amount is not None:
-            update_fields["amount"] = float(data.amount)
-        if data.note is not None:
-            update_fields["note"] = data.note.strip()
-        if data.date is not None:
-            update_fields["date"] = data.date.isoformat() if hasattr(data.date, "isoformat") else str(data.date)[:10]
-        if data.category is not None:
-            update_fields["category"] = data.category.strip() or "General"
+        with cash_ledger_lock:
+            update_fields: dict = {}
+            if data.amount is not None:
+                update_fields["amount"] = float(data.amount)
+            if data.note is not None:
+                update_fields["note"] = data.note.strip()
+            if data.date is not None:
+                update_fields["date"] = data.date.isoformat() if hasattr(data.date, "isoformat") else str(data.date)[:10]
+            if data.category is not None:
+                update_fields["category"] = data.category.strip() or "General"
 
-        if not update_fields:
-            raise HTTPException(status_code=400, detail="No fields provided for update.")
+            if not update_fields:
+                raise HTTPException(status_code=400, detail="No fields provided for update.")
 
-        updated_record = None
-        try:
-            res = self.db.table("expenses").update(update_fields).eq("id", expense_id).execute()
-            if res.data:
-                updated_record = res.data[0]
-        except Exception as e:
-            if not is_missing_expenses_table_error(e):
-                logger.error("Failed to update expense in expenses table: %s", e)
+            try:
+                rpc_res = self.db.rpc(
+                    "mutate_business_expense_atomic",
+                    {"p_op": "update", "p_expense_id": str(expense_id), "p_payload": update_fields},
+                ).execute()
+                if isinstance(getattr(rpc_res, "data", None), dict):
+                    if rpc_res.data.get("not_found"):
+                        raise HTTPException(status_code=404, detail="Expense not found.")
+                    if rpc_res.data.get("ok") and rpc_res.data.get("record"):
+                        _invalidate_dashboard_cache()
+                        return rpc_res.data["record"]
+            except HTTPException:
                 raise
+            except Exception as rpc_err:
+                if "pgrst202" not in str(rpc_err).lower() and "does not exist" not in str(rpc_err).lower() and "could not find" not in str(rpc_err).lower():
+                    raise
 
-        expenses = self._load_expenses_from_settings()
-        found_in_settings = False
-        for e in expenses:
-            if str(e.get("id")) == str(expense_id):
-                e.update(update_fields)
-                found_in_settings = True
-                if not updated_record:
-                    updated_record = e
-                break
+            updated_record = None
+            try:
+                res = self.db.table("expenses").update(update_fields).eq("id", expense_id).execute()
+                if res.data:
+                    updated_record = res.data[0]
+            except Exception as e:
+                if not is_missing_expenses_table_error(e):
+                    logger.error("Failed to update expense in expenses table: %s", e)
+                    raise
 
-        if found_in_settings:
-            self._save_expenses_to_settings(expenses)
+            expenses = self._load_expenses_from_settings()
+            found_in_settings = False
+            for e in expenses:
+                if str(e.get("id")) == str(expense_id):
+                    e.update(update_fields)
+                    found_in_settings = True
+                    if not updated_record:
+                        updated_record = e
+                    break
 
-        if not updated_record:
-            raise HTTPException(status_code=404, detail="Expense not found.")
+            if found_in_settings:
+                self._save_expenses_to_settings(expenses)
 
-        _invalidate_dashboard_cache()
-        return updated_record
+            if not updated_record:
+                raise HTTPException(status_code=404, detail="Expense not found.")
+
+            _invalidate_dashboard_cache()
+            return updated_record
 
     def get_total_expenses(self) -> Decimal:
         """

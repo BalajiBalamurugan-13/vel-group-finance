@@ -323,6 +323,9 @@ class DisbursementAuditItem(BaseModel):
     group_id: Optional[str] = None
     group_code: Optional[str] = None
     group_name: Optional[str] = None
+    loan_cycle_id: Optional[str] = None
+    cycle_number: Optional[int] = None
+    round_number: Optional[int] = None
     disbursement_date: date
     loan_amount: Decimal = Field(decimal_places=2)
     note_cost: Decimal = Field(decimal_places=2)

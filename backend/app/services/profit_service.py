@@ -177,8 +177,7 @@ class ProfitService:
                 f_cyc = executor.submit(
                     self._fetch_all,
                     "loan_cycles",
-                    "id, member_id, group_id, status, "
-                    "scheme:schemes(loan_amount, weekly_installment, total_weeks)",
+                    "*, scheme:schemes(loan_amount, weekly_installment, total_weeks)",
                 )
                 f_col = executor.submit(
                     self._fetch_all,
@@ -216,7 +215,18 @@ class ProfitService:
             "Additional Investment": 0,
             "Recycled Collections": 0,
         }
-        for g in groups_data:
+        # Prefer immutable group_rounds funding attribution when available (post-012)
+        rounds_for_funding: list[dict] = []
+        try:
+            rounds_for_funding = self._fetch_all(
+                "group_rounds",
+                "id, group_id, round_number, start_date, created_at, funding_source, status",
+            )
+        except Exception:
+            rounds_for_funding = []
+
+        funding_entities = rounds_for_funding if rounds_for_funding else groups_data
+        for g in funding_entities:
             fs = g.get("funding_source")
             s_date = g.get("start_date") or g.get("created_at")
             is_week_1 = False
@@ -229,7 +239,7 @@ class ProfitService:
                     pass
 
             if is_week_1:
-                # Per Section 8: All groups starting in Week 1 (9 Aug 2026) were created with Initial Investment
+                # Per Section 8: All groups/rounds starting in Week 1 (9 Aug 2026) were created with Initial Investment
                 fs = "Initial Investment"
             elif not fs:
                 fs = "Recycled Collections"
@@ -254,7 +264,12 @@ class ProfitService:
             gid = str(c.get("group_id") or "")
             group_obj = groups_by_id.get(gid) or ({"id": gid} if gid else None)
             scheme_installment = get_scheme_weekly_installment(scheme, group_obj)
-            effective_installment = get_effective_weekly_installment(group_obj, scheme, self.db, overrides=overrides)
+            cyc_inst_override = (
+                Decimal(str(c["weekly_installment"]))
+                if c.get("weekly_installment") is not None
+                else None
+            )
+            effective_installment = cyc_inst_override or get_effective_weekly_installment(group_obj, scheme, self.db, overrides=overrides)
             weeks = int(scheme.get("total_weeks") or 0)
             repayment = scheme_installment * Decimal(weeks)
             profit = repayment - loan_amt
@@ -663,8 +678,7 @@ class ProfitService:
                 f_cyc = executor.submit(
                     self._fetch_all,
                     "loan_cycles",
-                    "id, start_date, created_at, group_id, "
-                    "scheme:schemes(loan_amount, weekly_installment, total_weeks)",
+                    "*, scheme:schemes(loan_amount, weekly_installment, total_weeks)",
                 )
                 f_ov = executor.submit(load_overrides, self.db)
 
@@ -685,25 +699,70 @@ class ProfitService:
             inv_by_week.setdefault(w, []).append(inv)
 
         groups_by_id: Dict[str, dict] = {str(g["id"]): g for g in groups if g.get("id") is not None}
+        # Prefer immutable group_rounds for weekly creation/funding breakdown when present (post-012)
+        weekly_rounds: list[dict] = []
+        round_member_counts: Dict[str, int] = {}
+        try:
+            weekly_rounds = self._fetch_all(
+                "group_rounds",
+                "id, group_id, round_number, start_date, created_at, funding_source, recycled_sub_type, owner_investment_amount, scheme:schemes(*)",
+            )
+            if weekly_rounds:
+                for rm in self._fetch_all("group_round_members", "id, round_id"):
+                    rid = str(rm.get("round_id") or "")
+                    if rid:
+                        round_member_counts[rid] = round_member_counts.get(rid, 0) + 1
+        except Exception:
+            weekly_rounds = []
+
         groups_by_week: Dict[int, List[dict]] = {}
-        for g in groups:
-            raw_date = g.get("start_date") or g.get("created_at")
-            if raw_date:
-                d = date.fromisoformat(raw_date[:10]) if isinstance(raw_date, str) else raw_date
-                w = get_business_week(d)
-            else:
-                w = 1
-            groups_by_week.setdefault(w, []).append(g)
+        if weekly_rounds:
+            for rnd in weekly_rounds:
+                base_g = groups_by_id.get(str(rnd.get("group_id") or "")) or {}
+                raw_date = rnd.get("start_date") or rnd.get("created_at") or base_g.get("start_date")
+                w = get_business_week(date.fromisoformat(str(raw_date)[:10])) if raw_date else 1
+                rnd_num = int(rnd.get("round_number") or 1)
+                g_name = base_g.get("group_name") or ""
+                entry = {
+                    **base_g,
+                    "id": base_g.get("id") or rnd.get("group_id"),
+                    "group_name": f"{g_name} (R{rnd_num})" if rnd_num > 1 else g_name,
+                    "start_date": rnd.get("start_date") or base_g.get("start_date"),
+                    "funding_source": rnd.get("funding_source") or base_g.get("funding_source"),
+                    "recycled_sub_type": rnd.get("recycled_sub_type") or base_g.get("recycled_sub_type"),
+                    "owner_investment_amount": rnd.get("owner_investment_amount") if rnd.get("owner_investment_amount") is not None else base_g.get("owner_investment_amount"),
+                    "scheme": rnd.get("scheme") or base_g.get("scheme") or {},
+                    "_round_member_count": round_member_counts.get(str(rnd["id"]), 0),
+                }
+                groups_by_week.setdefault(w, []).append(entry)
+        else:
+            for g in groups:
+                raw_date = g.get("start_date") or g.get("created_at")
+                if raw_date:
+                    d = date.fromisoformat(raw_date[:10]) if isinstance(raw_date, str) else raw_date
+                    w = get_business_week(d)
+                else:
+                    w = 1
+                groups_by_week.setdefault(w, []).append(g)
 
         members_by_week: Dict[int, int] = {}
-        for m in members:
-            jw = m.get("joined_week")
-            if jw and isinstance(jw, int) and jw > 0:
-                members_by_week[jw] = members_by_week.get(jw, 0) + 1
-            elif m.get("created_at"):
-                d = date.fromisoformat(str(m["created_at"])[:10])
-                w = get_business_week(d)
+        if weekly_rounds:
+            for c in cycles:
+                c_date = c.get("joined_date") or c.get("start_date") or c.get("created_at")
+                if c_date:
+                    w = get_business_week(date.fromisoformat(str(c_date)[:10]))
+                else:
+                    w = int(c.get("joined_week") or 1)
                 members_by_week[w] = members_by_week.get(w, 0) + 1
+        else:
+            for m in members:
+                jw = m.get("joined_week")
+                if jw and isinstance(jw, int) and jw > 0:
+                    members_by_week[jw] = members_by_week.get(jw, 0) + 1
+                elif m.get("created_at"):
+                    d = date.fromisoformat(str(m["created_at"])[:10])
+                    w = get_business_week(d)
+                    members_by_week[w] = members_by_week.get(w, 0) + 1
 
         actual_collections_by_week: Dict[int, Decimal] = {}
         for c in collections:
@@ -731,7 +790,12 @@ class ProfitService:
             gid = str(c.get("group_id") or "")
             group_obj = groups_by_id.get(gid) or ({"id": gid} if gid else None)
             scheme_installment = get_scheme_weekly_installment(scheme, group_obj)
-            effective_installment = get_effective_weekly_installment(group_obj, scheme, self.db, overrides=overrides)
+            cyc_inst_override = (
+                Decimal(str(c["weekly_installment"]))
+                if c.get("weekly_installment") is not None
+                else None
+            )
+            effective_installment = cyc_inst_override or get_effective_weekly_installment(group_obj, scheme, self.db, overrides=overrides)
             total_weeks = int(scheme.get("total_weeks") or 0)
             # Contractual repayment & profit ALWAYS come from original scheme terms
             contractual_repayment = scheme_installment * Decimal(total_weeks)
@@ -801,10 +865,13 @@ class ProfitService:
 
                 funding_breakdown[fs] = funding_breakdown.get(fs, 0) + 1
 
-                # Original group creation member count & loan capital deployed
+                # Original round/group creation member count & loan capital deployed
                 # (must NOT drop to 0 when historical groups/members complete or close early).
-                members_list = g.get("members") or []
-                created_m_count = len(members_list)
+                if "_round_member_count" in g:
+                    created_m_count = int(g["_round_member_count"])
+                else:
+                    members_list = g.get("members") or []
+                    created_m_count = len(members_list)
 
                 scheme = g.get("scheme") or {}
                 scheme_loan_amt = Decimal(str(scheme.get("loan_amount") or "0.00"))

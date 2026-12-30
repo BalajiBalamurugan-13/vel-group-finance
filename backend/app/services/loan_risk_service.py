@@ -91,7 +91,7 @@ class LoanRiskService:
                     f_cycs = executor.submit(
                         self._fetch_all,
                         "loan_cycles",
-                        "id, member_id, group_id, status",
+                        "*, scheme:schemes(scheme_name, loan_amount, weekly_installment, total_weeks)",
                         lambda q: q.eq("status", "Active"),
                     )
                     f_cols = executor.submit(
@@ -114,11 +114,14 @@ class LoanRiskService:
                 return LoanRiskSummary()
 
             member_id_set = {str(m["id"]) for m in active_members}
-            member_cycle_map: dict[str, str] = {
-                str(c["member_id"]): str(c["id"])
-                for c in cycles
-                if str(c.get("member_id") or "") in member_id_set
-            }
+            cycle_by_id: dict[str, dict] = {}
+            member_cycle_map: dict[str, str] = {}
+            for c in cycles:
+                mid = str(c.get("member_id") or "")
+                if mid in member_id_set:
+                    cid = str(c["id"])
+                    member_cycle_map[mid] = cid
+                    cycle_by_id[cid] = c
             cycle_ids = [cid for cid in member_cycle_map.values() if cid]
             cycle_id_set = set(cycle_ids)
             cycle_collections: dict[str, list[dict]] = {}
@@ -156,7 +159,7 @@ class LoanRiskService:
                     cycles.extend(
                         self._fetch_all(
                             "loan_cycles",
-                            "id, member_id, group_id, status",
+                            "*, scheme:schemes(scheme_name, loan_amount, weekly_installment, total_weeks)",
                             apply_filters=lambda q, c=chunk: q.in_("member_id", c).eq("status", "Active"),
                         )
                     )
@@ -164,6 +167,7 @@ class LoanRiskService:
                 logger.error("Failed to query active loan cycles: %s", e)
                 raise HTTPException(status_code=500, detail=f"Database error loading loan cycles for risk analysis: {e}")
 
+            cycle_by_id = {str(c["id"]): c for c in cycles}
             member_cycle_map = {str(c["member_id"]): str(c["id"]) for c in cycles}
             cycle_ids = [cid for cid in member_cycle_map.values() if cid]
             cycle_collections = {}
@@ -205,13 +209,26 @@ class LoanRiskService:
 
             mid = str(member["id"])
             cid = member_cycle_map.get(mid)
-            weekly_installment = get_effective_weekly_installment(group, scheme, self.db, overrides=overrides)
+            active_cyc = cycle_by_id.get(cid) if cid else None
+            # Prefer immutable active cycle/round scheme, installment, start_date & joined_week
+            if active_cyc and isinstance(active_cyc.get("scheme"), dict):
+                scheme = active_cyc["scheme"]
+            cyc_inst = (
+                Decimal(str(active_cyc["weekly_installment"]))
+                if active_cyc and active_cyc.get("weekly_installment") is not None
+                else None
+            )
+            weekly_installment = cyc_inst or get_effective_weekly_installment(group, scheme, self.db, overrides=overrides)
             total_weeks = int(scheme.get("total_weeks") or 0)
             loan_amount = Decimal(str(scheme.get("loan_amount") or "0.00"))
-            joined_week = int(member.get("joined_week") or 1)
+            joined_week = int(
+                (active_cyc.get("joined_week") if active_cyc and active_cyc.get("joined_week") is not None else None)
+                or member.get("joined_week")
+                or 1
+            )
 
-            # Expected weeks calculation based on group's start_date and scheduled weekday
-            group_start_raw = group.get("start_date")
+            # Expected weeks calculation based on active round/cycle start_date (falls back to group.start_date)
+            group_start_raw = (active_cyc.get("start_date") if active_cyc and active_cyc.get("start_date") else None) or group.get("start_date")
             if group_start_raw:
                 if isinstance(group_start_raw, str):
                     g_start = date.fromisoformat(group_start_raw[:10])

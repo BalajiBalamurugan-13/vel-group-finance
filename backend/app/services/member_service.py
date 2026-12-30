@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from supabase import Client
 
 from app.core.business_week import BUSINESS_START_DATE, get_business_week
+from app.core.cash_guard import cash_ledger_lock
 from app.core.finance_calc import (
     calculate_repayment_schedule,
     get_effective_weekly_installment,
@@ -169,7 +170,7 @@ class MemberService:
                 f_cycs = executor.submit(
                     self._fetch_all_paginated,
                     "loan_cycles",
-                    "id, member_id, group_id, scheme_id, cycle_number, status, start_date, end_date, cycle_code, scheme:schemes(loan_amount, weekly_installment, total_weeks, note_cost, scheme_name)",
+                    "*, scheme:schemes(loan_amount, weekly_installment, total_weeks, note_cost, scheme_name)",
                     None,
                 )
                 f_cols = executor.submit(
@@ -211,7 +212,7 @@ class MemberService:
                     cycle_rows.extend(
                         self._fetch_all_paginated(
                             "loan_cycles",
-                            "id, member_id, group_id, scheme_id, cycle_number, status, start_date, end_date, cycle_code, scheme:schemes(loan_amount, weekly_installment, total_weeks, note_cost, scheme_name)",
+                            "*, scheme:schemes(loan_amount, weekly_installment, total_weeks, note_cost, scheme_name)",
                             apply_filters=lambda q, c=chunk: q.in_("member_id", c),
                         )
                     )
@@ -296,6 +297,11 @@ class MemberService:
             m["total_paid_amount"] = float(total_paid)
             group = m.get("group") or {}
             scheme = (curr_cycle.get("scheme") if curr_cycle and isinstance(curr_cycle.get("scheme"), dict) else None) or group.get("scheme") or {}
+            cyc_inst = (
+                Decimal(str(curr_cycle["weekly_installment"]))
+                if curr_cycle and curr_cycle.get("weekly_installment") is not None
+                else None
+            )
             sched = calculate_repayment_schedule(
                 scheme=scheme,
                 group=group,
@@ -303,8 +309,23 @@ class MemberService:
                 paid_installment_count=raw_weeks,
                 existing_week_numbers=week_nums,
                 db=self.db,
+                effective_weekly_installment=cyc_inst,
                 overrides=overrides,
             )
+            if curr_cycle:
+                if curr_cycle.get("scheme") and isinstance(curr_cycle["scheme"], dict):
+                    m["scheme_name"] = curr_cycle["scheme"].get("scheme_name") or m.get("scheme_name")
+                    la_dec = Decimal(str(curr_cycle["scheme"].get("loan_amount") or "0.00"))
+                    nc_dec = Decimal(str(curr_cycle["scheme"].get("note_cost") or "0.00"))
+                    m["loan_amount"] = la_dec
+                    m["note_cost"] = nc_dec
+                    m["cash_given"] = la_dec - nc_dec
+                if cyc_inst is not None:
+                    m["weekly_installment"] = cyc_inst
+                if curr_cycle.get("joined_week") is not None:
+                    m["joined_week"] = int(curr_cycle["joined_week"])
+                if curr_cycle.get("joined_date") is not None:
+                    m["joined_date"] = curr_cycle["joined_date"]
             m["total_weeks"] = sched.scheme_total_weeks
             m["scheme_weekly_installment"] = sched.scheme_weekly_installment
             m["contractual_repayment"] = sched.contractual_repayment
@@ -346,20 +367,123 @@ class MemberService:
 
         member = response.data[0]
 
-        # Fetch active loan cycle with loan transaction if available
-        cycle_res = (
-            self.db.table("loan_cycles")
-            .select("*, loan_transactions(*)")
-            .eq("member_id", str(member_id))
-            .order("cycle_number", desc=True)
-            .limit(1)
-            .execute()
-        )
-        if cycle_res.data:
-            cycle = cycle_res.data[0]
-            txs = cycle.pop("loan_transactions", [])
-            cycle["loan_transaction"] = txs[0] if txs else None
-            member["current_cycle"] = cycle
+        # Fetch ALL loan cycles (prefer customer_id across groups when present, else member_id)
+        cust_id = member.get("customer_id")
+        all_cycles: list[dict] = []
+        try:
+            if cust_id:
+                all_cycles_res = (
+                    self.db.table("loan_cycles")
+                    .select("*, loan_transactions(*), scheme:schemes(*)")
+                    .eq("customer_id", str(cust_id))
+                    .order("start_date", desc=True)
+                    .order("cycle_number", desc=True)
+                    .execute()
+                )
+            else:
+                all_cycles_res = (
+                    self.db.table("loan_cycles")
+                    .select("*, loan_transactions(*), scheme:schemes(*)")
+                    .eq("member_id", str(member_id))
+                    .order("cycle_number", desc=True)
+                    .execute()
+                )
+            raw_c = all_cycles_res.data
+            if isinstance(raw_c, list):
+                all_cycles = [c for c in raw_c if isinstance(c, dict)]
+        except Exception:
+            all_cycles = []
+
+        if not all_cycles:
+            try:
+                cycle_res = (
+                    self.db.table("loan_cycles")
+                    .select("*, loan_transactions(*)")
+                    .eq("member_id", str(member_id))
+                    .order("cycle_number", desc=True)
+                    .limit(1)
+                    .execute()
+                )
+                raw_fallback = cycle_res.data
+                if isinstance(raw_fallback, list):
+                    all_cycles = [c for c in raw_fallback if isinstance(c, dict)]
+            except Exception:
+                all_cycles = []
+
+        # Pick active cycle first, otherwise highest cycle_number/latest start_date
+        if all_cycles:
+            def _cycle_sort_key(c: dict) -> tuple:
+                return (
+                    1 if c.get("status") == "Active" else 0,
+                    str(c.get("start_date") or ""),
+                    int(c.get("cycle_number") or 0),
+                )
+            sorted_cycles = sorted(all_cycles, key=_cycle_sort_key, reverse=True)
+            for c in sorted_cycles:
+                txs = c.pop("loan_transactions", [])
+                c["loan_transaction"] = txs[0] if isinstance(txs, list) and txs else (txs if isinstance(txs, dict) else None)
+            member["current_cycle"] = sorted_cycles[0]
+
+            # Build distinct per-cycle loan_history with immutable scheme terms & paid totals
+            hist_cids = [str(c["id"]) for c in sorted_cycles if c.get("id")]
+            hist_paid_map: dict[str, Decimal] = {}
+            if hist_cids:
+                for idx in range(0, len(hist_cids), 200):
+                    chunk = hist_cids[idx : idx + 200]
+                    for r in self._fetch_all_paginated(
+                        "collections",
+                        "id, loan_cycle_id, amount_paid, payment_status",
+                        apply_filters=lambda q, ch=chunk: q.in_("loan_cycle_id", ch).eq("payment_status", "Paid"),
+                    ):
+                        if r.get("payment_status") in (None, "Paid") and r.get("loan_cycle_id"):
+                            hcid = str(r["loan_cycle_id"])
+                            hist_paid_map[hcid] = hist_paid_map.get(hcid, Decimal("0.00")) + Decimal(str(r.get("amount_paid") or "0.00"))
+
+            hist_gids = sorted({str(c.get("group_id")) for c in sorted_cycles if c.get("group_id")})
+            hist_gmap: dict[str, dict] = {}
+            if hist_gids:
+                try:
+                    for gr in self._fetch_all_paginated("groups", "id, group_code, group_name", lambda q: q.in_("id", hist_gids)):
+                        hist_gmap[str(gr["id"])] = gr
+                except Exception:
+                    pass
+
+            hist_rids = sorted({str(c.get("round_id")) for c in sorted_cycles if c.get("round_id")})
+            hist_rmap: dict[str, int] = {}
+            if hist_rids:
+                try:
+                    for rr in self._fetch_all_paginated("group_rounds", "id, round_number", lambda q: q.in_("id", hist_rids)):
+                        hist_rmap[str(rr["id"])] = int(rr.get("round_number") or 1)
+                except Exception:
+                    pass
+
+            loan_history = []
+            for c in sorted_cycles:
+                hc_sch = c.get("scheme") if isinstance(c.get("scheme"), dict) else (member.get("group") or {}).get("scheme") or {}
+                hc_sch_la = Decimal(str(hc_sch.get("loan_amount") or "0.00"))
+                hc_sch_inst = Decimal(str(hc_sch.get("weekly_installment") or "0.00"))
+                hc_wks = int(hc_sch.get("total_weeks") or 0)
+                hc_rep = hc_sch_inst * Decimal(hc_wks)
+                hc_paid = hist_paid_map.get(str(c["id"]), Decimal("0.00"))
+                hc_out = max(Decimal("0.00"), hc_rep - hc_paid) if c.get("status") == "Active" else Decimal("0.00")
+                hg = hist_gmap.get(str(c.get("group_id") or "")) or {}
+                loan_history.append({
+                    **{k: v for k, v in c.items() if k != "scheme"},
+                    "group_name": hg.get("group_name") or (member.get("group") or {}).get("group_name"),
+                    "group_code": hg.get("group_code"),
+                    "round_number": hist_rmap.get(str(c.get("round_id") or "")),
+                    "scheme_name": hc_sch.get("scheme_name"),
+                    "loan_amount": hc_sch_la,
+                    "scheme_weekly_installment": hc_sch_inst,
+                    "weekly_installment": Decimal(str(c["weekly_installment"])) if c.get("weekly_installment") is not None else hc_sch_inst,
+                    "total_weeks": hc_wks,
+                    "contractual_repayment": hc_rep,
+                    "total_paid_amount": hc_paid,
+                    "outstanding_amount": hc_out,
+                })
+            member["loan_history"] = loan_history
+        else:
+            member["loan_history"] = []
 
         # Fetch paid collections scoped strictly to current loan_cycle_id (renewal-safe!)
         current_cycle = member.get("current_cycle")
@@ -387,7 +511,14 @@ class MemberService:
 
         overrides = load_overrides(self.db)
         group = member.get("group") or {}
-        scheme = group.get("scheme") or {}
+        # Prefer current_cycle.scheme (immutable terms) over mutable group.scheme!
+        cycle_scheme = current_cycle.get("scheme") if current_cycle and isinstance(current_cycle.get("scheme"), dict) else None
+        scheme = cycle_scheme or group.get("scheme") or {}
+        cyc_inst = (
+            Decimal(str(current_cycle["weekly_installment"]))
+            if current_cycle and current_cycle.get("weekly_installment") is not None
+            else None
+        )
         sched = calculate_repayment_schedule(
             scheme=scheme,
             group=group,
@@ -395,6 +526,7 @@ class MemberService:
             paid_installment_count=raw_weeks,
             existing_week_numbers=week_nums,
             db=self.db,
+            effective_weekly_installment=cyc_inst,
             overrides=overrides,
         )
         member["total_weeks"] = sched.scheme_total_weeks
@@ -421,7 +553,11 @@ class MemberService:
         self._enrich_member_calculations(member, overrides=overrides)
         return member
 
-    def create_member(self, data: MemberCreate) -> dict:
+    def create_member(
+        self,
+        data: MemberCreate,
+        idempotency_key: Optional[str] = None,
+    ) -> dict:
         """
         Create a new member and add to target group.
 
@@ -473,6 +609,54 @@ class MemberService:
                 detail="Group does not have a valid scheme assigned.",
             )
 
+        # When adding a member to a renewed group (Round 2+), resolve authoritative
+        # scheme, start_date, weekly_installment, and round_id from the active round.
+        # Fail closed if round metadata is missing!
+        curr_round_id = str(group["current_round_id"]) if group.get("current_round_id") else None
+        is_renewed = int(group.get("current_round_number") or 1) > 1
+        round_weekly_installment: Optional[Decimal] = None
+        if curr_round_id:
+            try:
+                r_res = (
+                    self.db.table("group_rounds")
+                    .select("id, round_number, status, scheme_id, weekly_installment, start_date, scheme:schemes(*)")
+                    .eq("id", curr_round_id)
+                    .limit(1)
+                    .execute()
+                )
+                r_rows = r_res.data if isinstance(getattr(r_res, "data", None), list) else []
+                if r_rows and isinstance(r_rows[0], dict):
+                    rnd = r_rows[0]
+                    if rnd.get("scheme"):
+                        scheme = rnd["scheme"]
+                        group = {**group, "scheme": scheme, "scheme_id": rnd.get("scheme_id") or scheme.get("id")}
+                    if rnd.get("start_date"):
+                        group = {**group, "start_date": rnd["start_date"]}
+                    if rnd.get("weekly_installment") is not None:
+                        round_weekly_installment = Decimal(str(rnd["weekly_installment"]))
+                        group = {**group, "weekly_installment": float(round_weekly_installment)}
+                elif is_renewed:
+                    raise HTTPException(
+                        status_code=500,
+                        detail="Current round metadata is missing for this renewed group. Refusing to add member with Round 1 terms.",
+                    )
+            except HTTPException:
+                raise
+            except Exception as e:
+                if is_renewed:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Failed to load current round metadata for renewed group: {e}",
+                    )
+        elif is_renewed:
+            raise HTTPException(
+                status_code=500,
+                detail="Renewed group is missing current_round_id. Refusing to add member with Round 1 terms.",
+            )
+
+        if round_weekly_installment is None and group.get("weekly_installment") is not None:
+            round_weekly_installment = Decimal(str(group["weekly_installment"]))
+
         phone_cleaned = data.phone_number.strip()
 
         # 3. Calculate joined_date and joined_week
@@ -483,7 +667,94 @@ class MemberService:
         # started yet and there are no missed weeks.
         joined_week = self._resolve_joined_week(group, joined_date)
 
-        # 4. Insert Member Record
+        # For Active renewed groups (Round 2+), execute onboarding atomically via PostgreSQL RPC
+        # so any error leaves ZERO partial customer/member/cycle/disbursement/round-member writes.
+        if group_status == "Active" and is_renewed:
+            clean_key = (idempotency_key or "").strip()
+            if len(clean_key) < 8:
+                raise HTTPException(
+                    status_code=400,
+                    detail="An Idempotency-Key (minimum 8 characters) is required to add a member to a renewed group safely.",
+                )
+            from app.core.business_week import get_ist_today
+            if joined_date > get_ist_today():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Joined/disbursement date ({joined_date.isoformat()}) cannot be in the future.",
+                )
+            round_start_d = self._parse_date(group.get("start_date"))
+            if round_start_d and joined_date < round_start_d:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Joined/disbursement date ({joined_date.isoformat()}) cannot be before active round start date ({round_start_d.isoformat()}).",
+                )
+
+            payload = {
+                "member_name": data.member_name.strip(),
+                "phone_number": phone_cleaned,
+                "address": data.address.strip(),
+                "photo_url": data.photo_url,
+                "nominee": data.nominee,
+                "id_proof": data.id_proof,
+                "remarks": data.remarks,
+                "joined_date": joined_date.isoformat(),
+            }
+            with cash_ledger_lock:
+                try:
+                    rpc_res = self.db.rpc(
+                        "add_member_to_renewed_round_atomic",
+                        {
+                            "p_group_id": str(data.group_id),
+                            "p_payload": payload,
+                            "p_idempotency_key": clean_key,
+                            "p_actor": None,
+                        },
+                    ).execute()
+                except Exception as exc:
+                    msg = str(exc)
+                    msg_l = msg.lower()
+                    if "idempotency_conflict" in msg_l:
+                        raise HTTPException(status_code=409, detail=msg)
+                    if "validation:" in msg_l:
+                        raise HTTPException(status_code=400, detail=msg)
+                    if "pgrst202" in msg_l or (
+                        "add_member_to_renewed_round_atomic" in msg_l
+                        and ("does not exist" in msg_l or "could not find" in msg_l)
+                    ):
+                        raise HTTPException(
+                            status_code=503,
+                            detail=(
+                                "Renewed-group member onboarding RPC 'add_member_to_renewed_round_atomic' "
+                                "is not installed. Apply updated Migration 012 before adding late joiners."
+                            ),
+                        )
+                    logger.error("add_member_to_renewed_round_atomic failed for group %s: %s", data.group_id, exc)
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Failed to add member to renewed round atomically (rolled back): {msg}",
+                    )
+
+                rpc_data = rpc_res.data
+                if not isinstance(rpc_data, dict) or not isinstance(rpc_data.get("member"), dict):
+                    raise HTTPException(
+                        status_code=500,
+                        detail="Unexpected response from add_member_to_renewed_round_atomic.",
+                    )
+
+                new_member = dict(rpc_data["member"])
+                new_member["group"] = group
+                if isinstance(rpc_data.get("cycle"), dict):
+                    cycle = dict(rpc_data["cycle"])
+                    if isinstance(rpc_data.get("loan_transaction"), dict):
+                        cycle["loan_transaction"] = dict(rpc_data["loan_transaction"])
+                    new_member["current_cycle"] = cycle
+
+                self._enrich_member_calculations(new_member)
+                invalidate_dashboard_cache()
+                return new_member
+
+        # 4. Insert Member Record (ordinary Round 1 / Draft group flow preserved;
+        #    DB triggers automatically create/link group_round_members — NO duplicate INSERT!)
         member_insert = {
             "group_id": str(data.group_id),
             "member_name": data.member_name.strip(),
@@ -510,49 +781,64 @@ class MemberService:
         # Their loans are disbursed when the group is activated via
         # group_service.update_group_status(Draft -> Active).
         if group_status == "Active":
-            loan_amount = Decimal(str(scheme["loan_amount"]))
-            note_cost = Decimal(str(scheme.get("note_cost", "0.00")))
-            cash_given = loan_amount - note_cost
-
-            # Create Loan Cycle
-            cycle_insert = {
-                "member_id": new_member["id"],
-                "group_id": str(data.group_id),
-                "scheme_id": scheme["id"],
-                "cycle_number": 1,
-                "start_date": joined_date.isoformat(),
-                "status": "Active",
-            }
-            cycle_res = (
-                self.db.table("loan_cycles").insert(cycle_insert).execute()
-            )
-            if not cycle_res.data:
-                raise HTTPException(
-                    status_code=500, detail="Failed to create loan cycle for new member."
+            with cash_ledger_lock:
+                loan_amount = Decimal(str(scheme["loan_amount"]))
+                note_cost = Decimal(str(scheme.get("note_cost", "0.00")))
+                cash_given = loan_amount - note_cost
+                eff_inst = (
+                    round_weekly_installment
+                    if round_weekly_installment is not None
+                    else Decimal(str(scheme.get("weekly_installment") or "0.00"))
                 )
-            cycle = cycle_res.data[0]
 
-            # Create Loan Transaction (Immutable Disbursement Record)
-            tx_insert = {
-                "loan_cycle_id": cycle["id"],
-                "member_id": new_member["id"],
-                "loan_amount": float(loan_amount),
-                "note_cost": float(note_cost),
-                "cash_given": float(cash_given),
-                "disbursement_date": joined_date.isoformat(),
-                "remarks": f"Initial loan disbursement for {data.member_name.strip()}",
-            }
-            tx_res = (
-                self.db.table("loan_transactions")
-                .insert(tx_insert)
-                .execute()
-            )
-            if not tx_res.data:
-                raise HTTPException(
-                    status_code=500, detail="Failed to record loan disbursement transaction."
+                # Create Loan Cycle linked to active round & contractual terms
+                cycle_insert = {
+                    "member_id": new_member["id"],
+                    "group_id": str(data.group_id),
+                    "scheme_id": scheme["id"],
+                    "cycle_number": 1,
+                    "start_date": joined_date.isoformat(),
+                    "status": "Active",
+                }
+                if curr_round_id:
+                    cycle_insert["round_id"] = curr_round_id
+                if new_member.get("customer_id"):
+                    cycle_insert["customer_id"] = new_member["customer_id"]
+                if eff_inst > Decimal("0.00"):
+                    cycle_insert["weekly_installment"] = float(eff_inst)
+                cycle_insert["joined_week"] = joined_week
+                cycle_insert["joined_date"] = joined_date.isoformat()
+
+                cycle_res = (
+                    self.db.table("loan_cycles").insert(cycle_insert).execute()
                 )
-            cycle["loan_transaction"] = tx_res.data[0]
-            new_member["current_cycle"] = cycle
+                if not cycle_res.data:
+                    raise HTTPException(
+                        status_code=500, detail="Failed to create loan cycle for new member."
+                    )
+                cycle = cycle_res.data[0]
+
+                # Create Loan Transaction (Immutable Disbursement Record)
+                tx_insert = {
+                    "loan_cycle_id": cycle["id"],
+                    "member_id": new_member["id"],
+                    "loan_amount": float(loan_amount),
+                    "note_cost": float(note_cost),
+                    "cash_given": float(cash_given),
+                    "disbursement_date": joined_date.isoformat(),
+                    "remarks": f"Initial loan disbursement for {data.member_name.strip()}",
+                }
+                tx_res = (
+                    self.db.table("loan_transactions")
+                    .insert(tx_insert)
+                    .execute()
+                )
+                if not tx_res.data:
+                    raise HTTPException(
+                        status_code=500, detail="Failed to record loan disbursement transaction."
+                    )
+                cycle["loan_transaction"] = tx_res.data[0]
+                new_member["current_cycle"] = cycle
 
         self._enrich_member_calculations(new_member)
         invalidate_dashboard_cache()

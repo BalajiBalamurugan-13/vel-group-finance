@@ -114,8 +114,23 @@ class LoanCycleResponse(BaseModel):
     """Loan cycle summary."""
     id: UUID
     member_id: UUID
+    customer_id: Optional[UUID] = None
     group_id: UUID
+    group_name: Optional[str] = None
+    group_code: Optional[str] = None
+    round_id: Optional[UUID] = None
+    round_number: Optional[int] = None
     scheme_id: UUID
+    scheme_name: Optional[str] = None
+    loan_amount: Optional[Decimal] = None
+    weekly_installment: Optional[Decimal] = None
+    scheme_weekly_installment: Optional[Decimal] = None
+    total_weeks: Optional[int] = None
+    contractual_repayment: Optional[Decimal] = None
+    total_paid_amount: Optional[Decimal] = None
+    outstanding_amount: Optional[Decimal] = None
+    joined_week: Optional[int] = None
+    joined_date: Optional[date] = None
     cycle_number: int
     status: str
     start_date: Optional[date] = None
@@ -133,7 +148,9 @@ class MemberResponse(MemberBase):
     """
     id: UUID
     member_code: Optional[str] = None  # M-0001 — from migration 002
+    customer_id: Optional[UUID] = None
     group_id: UUID
+    round_number: Optional[int] = None
     joined_week: int = 1
     joined_date: Optional[date] = None
     status: MemberStatus
@@ -159,6 +176,7 @@ class MemberResponse(MemberBase):
     outstanding_amount: Optional[Decimal] = None
     overpaid_amount: Optional[Decimal] = None
     current_cycle: Optional[LoanCycleResponse] = None
+    loan_history: list[LoanCycleResponse] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 

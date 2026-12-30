@@ -443,6 +443,8 @@ export function CashDrawer({
                                 <p className="text-[10px] text-secondary-500 truncate mt-0.5">
                                   {item.group_name || 'Group'}
                                   {item.group_code ? ` (${item.group_code})` : ''}
+                                  {item.round_number ? ` • R${item.round_number}` : ''}
+                                  {item.cycle_number ? ` / C${item.cycle_number}` : ''}
                                 </p>
                               </div>
                               <span className="font-bold font-mono text-error-600 text-[11px] flex-shrink-0">

@@ -5,6 +5,7 @@ import { formatCurrency, formatDate } from '@/utils/format';
 import { MemberStatusBadge } from './MemberStatusBadge';
 import { EarlyCloseLoanModal } from './EarlyCloseLoanModal';
 import type { Member } from '../types';
+import { useMember } from '../hooks/useMembers';
 import { useCollections } from '@/features/collections/hooks/useCollections';
 import { CreditCard, History, MapPin, Phone, Shield, ShieldCheck, User, X } from 'lucide-react';
 import { useLanguage } from '@/i18n';
@@ -47,12 +48,16 @@ export function MemberDetailsModal({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
-  // Fetch payment history for this member
+  // Fetch payment history and full multi-cycle loan_history when modal is open
+  const { data: memberDetail } = useMember(isOpen && member?.id ? member.id : '');
+  const activeMember = memberDetail ?? member;
   const { data: memberCollections = [] } = useCollections(
-    member?.id ? { member_id: member.id } : undefined,
+    isOpen && member?.id ? { member_id: member.id } : undefined,
   );
 
   if (!isOpen || !member) return null;
+  const resolvedMember = activeMember || member;
+  const loanHistory = resolvedMember.loan_history || [];
 
   const loanAmount = Number(member.loan_amount || 0);
   const noteCost = Number(member.note_cost || 0);
@@ -372,6 +377,61 @@ export function MemberDetailsModal({
                     </div>
                   </>
                 )}
+              </div>
+            </div>
+          )}
+
+          {/* Past & Current Loan Cycles History (when member has multiple cycles / renewals) */}
+          {loanHistory.length > 1 && (
+            <div className="rounded-xl border border-border bg-surface p-3.5">
+              <div className="flex items-center gap-2 font-semibold text-secondary-900 mb-2.5 text-sm">
+                <History className="h-4 w-4 text-primary-600" />
+                {language === 'ta'
+                  ? `அனைத்து கடன் சுற்றுகள் (${loanHistory.length})`
+                  : `All Loan Cycles (${loanHistory.length})`}
+              </div>
+              <div className="space-y-1.5">
+                {loanHistory.map((hc) => (
+                  <div
+                    key={hc.id}
+                    className={`rounded-lg border px-3 py-2 text-xs ${
+                      hc.status === 'Active'
+                        ? 'border-primary-200 bg-primary-50/40'
+                        : 'border-border bg-secondary-50/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-bold text-secondary-900">
+                          {language === 'ta' ? `சுழற்சி ${hc.cycle_number}` : `Cycle ${hc.cycle_number}`}
+                        </span>
+                        {hc.round_number && (
+                          <span className="text-[10px] font-semibold px-1.5 py-0.2 rounded bg-secondary-200 text-secondary-700">
+                            R{hc.round_number}
+                          </span>
+                        )}
+                        {hc.scheme_name && (
+                          <span className="text-[10px] text-primary-700 font-medium">
+                            {hc.scheme_name}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[10px] font-semibold text-secondary-600">
+                        {hc.status}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-[11px] text-secondary-600">
+                      <span>
+                        {hc.group_name || member.group_name}
+                        {hc.start_date ? ` • ${formatDate(hc.start_date)}` : ''}
+                      </span>
+                      <span className="font-mono font-semibold text-secondary-900">
+                        {formatCurrency(Number(hc.total_paid_amount || 0))} /{' '}
+                        {formatCurrency(Number(hc.contractual_repayment || 0))}
+                      </span>
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           )}

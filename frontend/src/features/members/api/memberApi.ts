@@ -38,8 +38,17 @@ export const memberApi = {
     return data.data;
   },
 
-  createMember: async (payload: MemberCreate): Promise<Member> => {
-    const { data } = await httpClient.post<ApiResponse<Member>>('/members', payload);
+  createMember: async (
+    input: MemberCreate | { payload: MemberCreate; idempotencyKey?: string },
+  ): Promise<Member> => {
+    const isWrapped = 'payload' in input;
+    const payload = isWrapped ? input.payload : input;
+    const idempotencyKey = isWrapped ? input.idempotencyKey : undefined;
+    const { data } = await httpClient.post<ApiResponse<Member>>(
+      '/members',
+      payload,
+      idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : undefined,
+    );
     return data.data;
   },
 

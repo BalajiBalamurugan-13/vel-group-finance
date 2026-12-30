@@ -104,3 +104,49 @@ export function useUpdateGroupStatus() {
     },
   });
 }
+
+export function useGroupRounds(groupId: string, enabled = true) {
+  return useQuery({
+    queryKey: [...GROUPS_QUERY_KEY, groupId, 'rounds'],
+    queryFn: () => groupApi.getGroupRounds(groupId),
+    enabled: Boolean(groupId) && enabled,
+  });
+}
+
+export function useDefaultRenewalPreview(groupId: string, enabled = true) {
+  return useQuery({
+    queryKey: [...GROUPS_QUERY_KEY, groupId, 'renewal-preview'],
+    queryFn: () => groupApi.getDefaultRenewalPreview(groupId),
+    enabled: Boolean(groupId) && enabled,
+    staleTime: 0,
+  });
+}
+
+export function useEligibleCustomers(search: string, excludeGroupId?: string, enabled = true) {
+  return useQuery({
+    queryKey: ['eligible-customers', search.trim(), excludeGroupId || ''],
+    queryFn: () => groupApi.getEligibleCustomers({ search, excludeGroupId }),
+    enabled,
+    staleTime: 10_000,
+  });
+}
+
+export function useRenewGroup() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: groupApi.renewGroup,
+    onSuccess: (_, variables) => {
+      queryClient.invalidateQueries({ queryKey: GROUPS_QUERY_KEY });
+      queryClient.invalidateQueries({ queryKey: [...GROUPS_QUERY_KEY, variables.groupId] });
+      queryClient.invalidateQueries({ queryKey: [...GROUPS_QUERY_KEY, variables.groupId, 'rounds'] });
+      queryClient.invalidateQueries({ queryKey: ['members'] });
+      queryClient.invalidateQueries({ queryKey: ['collections'] });
+      queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      queryClient.invalidateQueries({ queryKey: ['record-week-preview'] });
+      queryClient.invalidateQueries({ queryKey: ['loan-risk'] });
+      queryClient.invalidateQueries({ queryKey: ['profit'] });
+      queryClient.invalidateQueries({ queryKey: ['investments'] });
+    },
+  });
+}

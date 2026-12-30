@@ -17,8 +17,23 @@ export interface LoanCycle {
   id: string;
   cycle_code?: string | null; // LC-0001 — added in migration 002
   member_id: string;
+  customer_id?: string | null;
   group_id: string;
+  group_name?: string | null;
+  group_code?: string | null;
+  round_id?: string | null;
+  round_number?: number | null;
   scheme_id: string;
+  scheme_name?: string | null;
+  loan_amount?: string | number | null;
+  weekly_installment?: string | number | null;
+  scheme_weekly_installment?: string | number | null;
+  total_weeks?: number | null;
+  contractual_repayment?: string | number | null;
+  total_paid_amount?: string | number | null;
+  outstanding_amount?: string | number | null;
+  joined_week?: number | null;
+  joined_date?: string | null;
   cycle_number: number;
   status: string;
   start_date?: string | null;
@@ -29,7 +44,9 @@ export interface LoanCycle {
 export interface Member {
   id: string;
   member_code?: string | null; // M-0001 — added in migration 002
+  customer_id?: string | null;
   group_id: string;
+  round_number?: number | null;
   member_name: string;
   phone_number: string;
   address: string;
@@ -55,6 +72,7 @@ export interface Member {
   /** Total weeks under current installment schedule (e.g. 14 weeks at ₹1,000) */
   scheduled_total_weeks?: number | null;
   current_cycle?: LoanCycle | null;
+  loan_history?: LoanCycle[];
   /** Actual count of Paid collection records — populated by backend */
   weeks_paid?: number;
   remaining_installments?: number | null;

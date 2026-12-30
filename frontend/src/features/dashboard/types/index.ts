@@ -113,6 +113,9 @@ export interface DisbursementAuditItem {
   group_id?: string | null;
   group_code?: string | null;
   group_name?: string | null;
+  loan_cycle_id?: string | null;
+  cycle_number?: number | null;
+  round_number?: number | null;
   disbursement_date: string; // ISO YYYY-MM-DD
   /** Decimal strings from backend */
   loan_amount: string;

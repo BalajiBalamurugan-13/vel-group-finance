@@ -239,7 +239,7 @@ class DashboardService:
             f_cycs = executor.submit(
                 self._fetch_all,
                 "loan_cycles",
-                "id, member_id, group_id, scheme_id, status, scheme:schemes(loan_amount, weekly_installment, total_weeks)",
+                "*, scheme:schemes(loan_amount, weekly_installment, total_weeks)",
                 "id",
                 lambda q: q.eq("status", "Active"),
             )
@@ -335,7 +335,13 @@ class DashboardService:
                 paid_by_member_fallback[mid] = (prev_amt + amt, prev_cnt + 1)
 
         # Total Outstanding across ALL active loan cycles (fixed-contract, Decimal)
+        # Prefer cycle.weekly_installment (immutable round snapshot) over mutable group override.
         groups_by_id = {str(g["id"]): g for g in all_groups if g.get("id") is not None}
+        active_cycle_obj_by_member: dict[str, dict] = {
+            str(cyc.get("member_id")): cyc
+            for cyc in active_cycles
+            if cyc.get("member_id") and cyc.get("status") in (None, "Active")
+        }
         total_outstanding = Decimal("0.00")
         for cycle in active_cycles:
             scheme = cycle.get("scheme")
@@ -343,6 +349,11 @@ class DashboardService:
                 continue
             cid = str(cycle["id"])
             gid = str(cycle.get("group_id") or "")
+            cyc_inst = (
+                Decimal(str(cycle["weekly_installment"]))
+                if cycle.get("weekly_installment") is not None
+                else None
+            )
             tot_paid, paid_cnt = paid_by_cycle.get(cid, (Decimal("0.00"), 0))
             sched = calculate_repayment_schedule(
                 scheme=scheme,
@@ -350,6 +361,7 @@ class DashboardService:
                 total_paid_amount=tot_paid,
                 paid_installment_count=paid_cnt,
                 db=self.db,
+                effective_weekly_installment=cyc_inst,
                 overrides=overrides,
             )
             total_outstanding += sched.remaining_amount
@@ -365,7 +377,7 @@ class DashboardService:
                 active_groups += 1
                 active_groups_list.append(g)
                 start_date_raw = g.get("start_date")
-                if start_date_raw:
+                if start_date_raw and int(g.get("current_round_number") or 1) == 1:
                     try:
                         if date.fromisoformat(str(start_date_raw)[:10]) > week_end:
                             continue
@@ -385,9 +397,22 @@ class DashboardService:
                 member_count_by_group[gid] = member_count_by_group.get(gid, 0) + 1
                 g = group_map_eligible.get(gid)
                 if g is not None:
-                    scheme = g.get("scheme")
+                    mid = str(m.get("id") or "")
+                    active_cyc = active_cycle_obj_by_member.get(mid)
+                    # Prefer active cycle's immutable scheme & round start_date/installment over mutable group fields
+                    if active_cyc and active_cyc.get("start_date"):
+                        try:
+                            if date.fromisoformat(str(active_cyc["start_date"])[:10]) > week_end:
+                                continue
+                        except Exception:
+                            pass
+                    scheme = (active_cyc.get("scheme") if active_cyc and isinstance(active_cyc.get("scheme"), dict) else None) or g.get("scheme")
+                    cyc_inst = (
+                        Decimal(str(active_cyc["weekly_installment"]))
+                        if active_cyc and active_cyc.get("weekly_installment") is not None
+                        else None
+                    )
                     if scheme and scheme.get("total_weeks"):
-                        mid = str(m.get("id") or "")
                         active_cid = active_cycle_by_member.get(mid)
                         if active_cid:
                             tot_paid, paid_cnt = paid_by_cycle.get(active_cid, (Decimal("0.00"), 0))
@@ -401,11 +426,12 @@ class DashboardService:
                             total_paid_amount=tot_paid,
                             paid_installment_count=paid_cnt,
                             db=self.db,
+                            effective_weekly_installment=cyc_inst,
                             overrides=overrides,
                         )
                         weekly_expected += sched.next_installment_amount
                     else:
-                        weekly_expected += get_effective_weekly_installment(g, scheme, self.db, overrides=overrides)
+                        weekly_expected += cyc_inst or get_effective_weekly_installment(g, scheme, self.db, overrides=overrides)
 
         total_groups = len(all_groups)
         total_members = len(all_members)
@@ -825,6 +851,7 @@ class DashboardService:
 
         relevant_rows = included_rows + excluded_rows
         member_ids = [str(r.get("member_id") or "") for r in relevant_rows if r.get("member_id")]
+        cycle_ids = [str(r.get("loan_cycle_id") or "") for r in relevant_rows if r.get("loan_cycle_id")]
         members_map = (
             self._fetch_by_ids_chunked(
                 "members",
@@ -834,11 +861,25 @@ class DashboardService:
             if member_ids
             else {}
         )
-        group_ids = [
+        cycles_map = (
+            self._fetch_by_ids_chunked(
+                "loan_cycles",
+                "*",
+                cycle_ids,
+            )
+            if cycle_ids
+            else {}
+        )
+        # Resolve group_id strictly from loan_cycles.group_id (falls back to members.group_id)
+        group_ids = list({
+            str(c.get("group_id") or "")
+            for c in cycles_map.values()
+            if c.get("group_id")
+        } | {
             str(m.get("group_id") or "")
             for m in members_map.values()
             if m.get("group_id")
-        ]
+        })
         groups_map = (
             self._fetch_by_ids_chunked(
                 "groups",
@@ -849,11 +890,23 @@ class DashboardService:
             else {}
         )
 
+        # Resolve round numbers when round_id exists (post-012)
+        round_ids = [str(c.get("round_id")) for c in cycles_map.values() if c.get("round_id")]
+        rounds_map: dict[str, dict] = {}
+        if round_ids:
+            try:
+                rounds_map = self._fetch_by_ids_chunked("group_rounds", "id, round_number", round_ids)
+            except Exception:
+                rounds_map = {}
+
         def _build_item(r: dict) -> DisbursementAuditItem:
             mid = str(r.get("member_id") or "")
+            cid = str(r.get("loan_cycle_id") or "")
             mem = members_map.get(mid) or {}
-            gid = str(mem.get("group_id") or "") if mem.get("group_id") else None
+            cyc = cycles_map.get(cid) or {}
+            gid = str(cyc.get("group_id") or mem.get("group_id") or "") or None
             grp = groups_map.get(gid) if gid else {}
+            rnd = rounds_map.get(str(cyc.get("round_id") or "")) if cyc.get("round_id") else {}
             d_raw = str(r.get("disbursement_date") or "")[:10]
             return DisbursementAuditItem(
                 id=str(r["id"]),
@@ -864,6 +917,9 @@ class DashboardService:
                 group_id=gid,
                 group_code=grp.get("group_code") if grp else None,
                 group_name=grp.get("group_name") if grp else None,
+                loan_cycle_id=cid or None,
+                cycle_number=int(cyc["cycle_number"]) if cyc.get("cycle_number") is not None else None,
+                round_number=int(rnd["round_number"]) if rnd and rnd.get("round_number") is not None else None,
                 disbursement_date=date.fromisoformat(d_raw),
                 loan_amount=Decimal(str(r.get("loan_amount") or "0.00")).quantize(Decimal("0.01")),
                 note_cost=Decimal(str(r.get("note_cost") or "0.00")).quantize(Decimal("0.01")),

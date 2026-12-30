@@ -231,6 +231,11 @@ class CollectionService:
             (Decimal(str(r.get("amount_paid") or "0.00")) for r in paid_rows),
             Decimal("0.00"),
         )
+        cyc_inst = (
+            Decimal(str(loan_cycle["weekly_installment"]))
+            if loan_cycle.get("weekly_installment") is not None
+            else None
+        )
         sched = calculate_repayment_schedule(
             scheme=scheme,
             group=group,
@@ -238,6 +243,7 @@ class CollectionService:
             paid_installment_count=len(paid_rows),
             existing_week_numbers=paid_week_numbers,
             db=self.db,
+            effective_weekly_installment=cyc_inst,
         )
 
         # Prevent overpayment when loan is already fully paid or exceeds remaining balance
@@ -312,10 +318,13 @@ class CollectionService:
                 self.db.table("members").update({"status": "Completed"}).eq(
                     "id", str(member["id"])
                 ).execute()
-                self.db.table("loan_cycles").update({"status": "Completed"}).eq(
+                self.db.table("loan_cycles").update({
+                    "status": "Completed",
+                    "end_date": payment_date.isoformat(),
+                }).eq(
                     "id", str(loan_cycle["id"])
                 ).execute()
-                sync_group_completion_status(self.db, str(group["id"]))
+                sync_group_completion_status(self.db, str(group["id"]), completion_date=payment_date)
 
         invalidate_dashboard_cache()
         return self._enrich_collection(
@@ -515,24 +524,38 @@ class CollectionService:
             ins_res = self.db.table("collections").insert(insert_rows).execute()
             inserted_collections = ins_res.data or []
 
-            # 7. Mark Completed ONLY when contractual balance is fully paid
+            # 7. Mark Completed ONLY when contractual balance is fully paid (NO swallowed errors!)
             completed_cids: set[str] = set()
             completed_gids: set[str] = set()
+            comp_dates_by_gid: dict[str, date] = {}
             for item, member, loan_cycle, contractual_repayment in valid_items:
                 cid = str(loan_cycle["id"])
                 if cid in completed_cids:
                     continue
                 if paid_amounts_map.get(cid, Decimal("0.00")) >= contractual_repayment and member.get("status") == "Active":
                     completed_cids.add(cid)
-                    completed_gids.add(str((member.get("group") or {}).get("id") or member.get("group_id") or ""))
+                    gid_comp = str((member.get("group") or {}).get("id") or member.get("group_id") or "")
+                    completed_gids.add(gid_comp)
+                    p_dt = item.payment_date or date.today()
+                    comp_dates_by_gid[gid_comp] = max(comp_dates_by_gid.get(gid_comp, p_dt), p_dt)
                     try:
                         self.db.table("members").update({"status": "Completed"}).eq("id", str(member["id"])).execute()
-                        self.db.table("loan_cycles").update({"status": "Completed"}).eq("id", cid).execute()
-                    except Exception:
-                        pass
+                        self.db.table("loan_cycles").update({
+                            "status": "Completed",
+                            "end_date": p_dt.isoformat(),
+                        }).eq("id", cid).execute()
+                    except Exception as comp_err:
+                        logger.error(
+                            "Failed to mark member %s / cycle %s Completed after bulk collection: %s",
+                            member.get("id"), cid, comp_err,
+                        )
+                        raise HTTPException(
+                            status_code=500,
+                            detail=f"Collection recorded, but updating loan completion status failed for member {member.get('member_code') or member.get('id')}: {comp_err}",
+                        )
 
             for gid in sorted(g for g in completed_gids if g):
-                sync_group_completion_status(self.db, gid)
+                sync_group_completion_status(self.db, gid, completion_date=comp_dates_by_gid.get(gid))
 
             total_amount = sum((Decimal(str(r["amount_paid"])) for r in inserted_collections), Decimal("0.00"))
             enriched = self._enrich_collections_batch(inserted_collections)
@@ -731,6 +754,25 @@ class CollectionService:
             cycle_id = curr.get("loan_cycle_id")
             member_id = curr.get("member_id")
 
+            # BLOCKER 5 FIX: Block app-level edits to receipts from previous historical rounds
+            if cycle_id and curr.get("group_id"):
+                try:
+                    c_rnd_res = self.db.table("loan_cycles").select("round_id").eq("id", str(cycle_id)).limit(1).execute()
+                    g_rnd_res = self.db.table("groups").select("current_round_id").eq("id", str(curr["group_id"])).limit(1).execute()
+                    c_rnd_rows = c_rnd_res.data if isinstance(getattr(c_rnd_res, "data", None), list) else []
+                    g_rnd_rows = g_rnd_res.data if isinstance(getattr(g_rnd_res, "data", None), list) else []
+                    c_rid = c_rnd_rows[0].get("round_id") if c_rnd_rows and isinstance(c_rnd_rows[0], dict) else None
+                    g_rid = g_rnd_rows[0].get("current_round_id") if g_rnd_rows and isinstance(g_rnd_rows[0], dict) else None
+                    if c_rid and g_rid and str(c_rid) != str(g_rid):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="Cannot edit a receipt belonging to a previous completed round. Historical rounds are immutable.",
+                        )
+                except HTTPException:
+                    raise
+                except Exception as rnd_chk_err:
+                    logger.debug("Prior-round check skipped on pre-012 schema: %s", rnd_chk_err)
+
             # Prevent duplicate week_number within the same loan_cycle on edits
             if "week_number" in update_dict and update_dict["week_number"] is not None:
                 new_wk = int(update_dict["week_number"])
@@ -868,6 +910,25 @@ class CollectionService:
             cycle_id = row.get("loan_cycle_id")
             group_id = row.get("group_id")
 
+            # BLOCKER 5 FIX: Block app-level deletion of receipts from previous historical rounds
+            if cycle_id and group_id:
+                try:
+                    c_rnd_res = self.db.table("loan_cycles").select("round_id").eq("id", str(cycle_id)).limit(1).execute()
+                    g_rnd_res = self.db.table("groups").select("current_round_id").eq("id", str(group_id)).limit(1).execute()
+                    c_rnd_rows = c_rnd_res.data if isinstance(getattr(c_rnd_res, "data", None), list) else []
+                    g_rnd_rows = g_rnd_res.data if isinstance(getattr(g_rnd_res, "data", None), list) else []
+                    c_rid = c_rnd_rows[0].get("round_id") if c_rnd_rows and isinstance(c_rnd_rows[0], dict) else None
+                    g_rid = g_rnd_rows[0].get("current_round_id") if g_rnd_rows and isinstance(g_rnd_rows[0], dict) else None
+                    if c_rid and g_rid and str(c_rid) != str(g_rid):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="Cannot delete a receipt belonging to a previous completed round. Historical rounds are immutable.",
+                        )
+                except HTTPException:
+                    raise
+                except Exception as rnd_chk_err:
+                    logger.debug("Prior-round check skipped on pre-012 schema: %s", rnd_chk_err)
+
             self.db.table("collections").delete().eq("id", str(collection_id)).execute()
 
             # If a Paid collection was deleted, check if cycle dropped below contractual repayment
@@ -968,7 +1029,7 @@ class CollectionService:
                     _fetch_all_paginated,
                     self.db,
                     "loan_cycles",
-                    "id, member_id, group_id, status",
+                    "*, scheme:schemes(*)",
                     {"eq": [("status", "Active")]},
                     "id",
                 )
@@ -1321,19 +1382,22 @@ class CollectionService:
                 extra_eq=[("payment_status", "Paid")],
             )
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
             f_ov = executor.submit(load_overrides, self.db)
             f_mem = executor.submit(_fetch_chunked, "members", "id, member_name, phone_number", "id", member_ids)
             f_grp = executor.submit(_fetch_chunked, "groups", "id, group_name, location, weekly_installment, scheme:schemes(*)", "id", group_ids)
+            f_cyc = executor.submit(_fetch_chunked, "loan_cycles", "*, scheme:schemes(*)", "id", cycle_ids)
             f_paid = executor.submit(_fetch_paid_for_cycles)
 
             overrides = f_ov.result()
             member_rows = f_mem.result()
             group_rows = f_grp.result()
+            cycle_rows = f_cyc.result()
             paid_rows = f_paid.result()
 
         member_map = {str(m["id"]): m for m in member_rows if isinstance(m, dict) and m.get("id") is not None}
         group_map = {str(g["id"]): g for g in group_rows if isinstance(g, dict) and g.get("id") is not None}
+        cycle_map = {str(cy["id"]): cy for cy in cycle_rows if isinstance(cy, dict) and cy.get("id") is not None}
         cycle_id_set = set(cycle_ids)
         paid_counts: dict[str, int] = {}
         paid_amounts: dict[str, Decimal] = {}
@@ -1363,19 +1427,27 @@ class CollectionService:
                 item["phone_number"] = member.get("phone_number")
 
             group = item.pop("group", None) or group_map.get(str(item.get("group_id")))
+            loan_cycle = item.pop("loan_cycle", None) or cycle_map.get(str(item.get("loan_cycle_id")))
             scheme = None
+            cyc_inst = None
             if group:
                 item["group_name"] = group.get("group_name")
                 item["location"] = group.get("location")
+            # CRITICAL (Group Loan Renewal): ALWAYS prefer loan_cycle's immutable scheme
+            # and weekly_installment snapshot over mutable current group metadata!
+            if loan_cycle and isinstance(loan_cycle, dict):
+                if isinstance(loan_cycle.get("scheme"), dict):
+                    scheme = loan_cycle["scheme"]
+                if loan_cycle.get("weekly_installment") is not None:
+                    cyc_inst = Decimal(str(loan_cycle["weekly_installment"]))
+                if loan_cycle.get("cycle_number") is not None:
+                    item["cycle_number"] = int(loan_cycle["cycle_number"])
+            if not scheme and group:
                 scheme = group.get("scheme")
-
-            loan_cycle = item.pop("loan_cycle", None)
-            if loan_cycle and isinstance(loan_cycle, dict) and not scheme:
-                scheme = loan_cycle.get("scheme")
 
             if scheme:
                 cid = str(item.get("loan_cycle_id", ""))
-                cache_key = f"{cid}:{group.get('id') if group else ''}:{scheme.get('id') if isinstance(scheme, dict) else ''}"
+                cache_key = f"{cid}:{group.get('id') if group else ''}:{scheme.get('id') if isinstance(scheme, dict) else ''}:{cyc_inst}"
                 sched = sched_cache.get(cache_key)
                 if sched is None:
                     sched = calculate_repayment_schedule(
@@ -1384,6 +1456,7 @@ class CollectionService:
                         total_paid_amount=paid_amounts.get(cid, Decimal("0.00")),
                         paid_installment_count=paid_counts.get(cid, 0),
                         db=self.db,
+                        effective_weekly_installment=cyc_inst,
                         overrides=overrides,
                     )
                     sched_cache[cache_key] = sched
@@ -1535,7 +1608,7 @@ class CollectionService:
                 _fetch_all_paginated(
                     self.db,
                     "loan_cycles",
-                    "id, member_id, cycle_number, status, start_date, scheme:schemes(*)",
+                    "*, scheme:schemes(*)",
                     filters={"in_": [("member_id", active_mids)], "eq": [("status", "Active")]},
                     order_col="id",
                     order_desc=False,
@@ -1587,7 +1660,7 @@ class CollectionService:
                     _fetch_all_paginated,
                     self.db,
                     "loan_cycles",
-                    "id, member_id, cycle_number, status, start_date, scheme:schemes(*)",
+                    "*, scheme:schemes(*)",
                     {"eq": [("status", "Active")]},
                     "id",
                 )
@@ -1680,10 +1753,19 @@ class CollectionService:
             if not group:
                 continue
 
-            scheme = group.get("scheme") or {}
             m_cycle = cycle_map.get(mid)
             if not m_cycle:
                 continue
+            scheme = (
+                m_cycle.get("scheme")
+                if isinstance(m_cycle.get("scheme"), dict)
+                else None
+            ) or group.get("scheme") or {}
+            cyc_inst = (
+                Decimal(str(m_cycle["weekly_installment"]))
+                if m_cycle.get("weekly_installment") is not None
+                else None
+            )
 
             c_list = colls_map.get(mid, [])
             tot_c_paid = sum(
@@ -1698,6 +1780,7 @@ class CollectionService:
                 paid_installment_count=len(c_list),
                 existing_week_numbers=week_nums,
                 db=self.db,
+                effective_weekly_installment=cyc_inst,
                 overrides=overrides,
             )
 
@@ -1825,7 +1908,7 @@ class CollectionService:
             _fetch_all_paginated(
                 self.db,
                 "loan_cycles",
-                "id, member_id, cycle_number, status, start_date, scheme:schemes(*)",
+                "*, scheme:schemes(*)",
                 filters={"in_": [("member_id", active_mids)], "eq": [("status", "Active")]},
                 order_col="id",
                 order_desc=False,
@@ -1895,11 +1978,20 @@ class CollectionService:
             if not group:
                 continue
 
-            scheme = group.get("scheme") or {}
             m_cycle = cycle_map.get(mid)
             if not m_cycle:
                 errors.append(f"Member {m.get('member_name', mid)}: No active loan cycle eligible on {target_date.isoformat()}")
                 continue
+            scheme = (
+                m_cycle.get("scheme")
+                if isinstance(m_cycle.get("scheme"), dict)
+                else None
+            ) or group.get("scheme") or {}
+            cyc_inst = (
+                Decimal(str(m_cycle["weekly_installment"]))
+                if m_cycle.get("weekly_installment") is not None
+                else None
+            )
 
             cid = str(m_cycle["id"])
             c_list = colls_map.get(mid, [])
@@ -1915,6 +2007,7 @@ class CollectionService:
                 paid_installment_count=len(c_list),
                 existing_week_numbers=week_nums,
                 db=self.db,
+                effective_weekly_installment=cyc_inst,
                 overrides=overrides,
             )
 
@@ -2042,12 +2135,22 @@ class CollectionService:
             if comp_mid in inserted_member_ids:
                 try:
                     self.db.table("members").update({"status": "Completed"}).eq("id", comp_mid).execute()
-                    self.db.table("loan_cycles").update({"status": "Completed"}).eq("id", comp_cid).execute()
-                except Exception:
-                    pass
+                    self.db.table("loan_cycles").update({
+                        "status": "Completed",
+                        "end_date": target_date.isoformat(),
+                    }).eq("id", comp_cid).execute()
+                except Exception as comp_err:
+                    logger.error(
+                        "Failed to mark member %s / cycle %s Completed after whole-week collection: %s",
+                        comp_mid, comp_cid, comp_err,
+                    )
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Whole-week collection recorded, but completion update failed for cycle {comp_cid}: {comp_err}",
+                    )
 
         for gid in sorted(completed_gids):
-            sync_group_completion_status(self.db, gid)
+            sync_group_completion_status(self.db, gid, completion_date=target_date)
 
         actual_total_amount = sum(
             (Decimal(str(r["amount_paid"])) for r in inserted_rows), Decimal("0.00")

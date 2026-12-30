@@ -1,7 +1,7 @@
 from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Header, Query, status
 from supabase import Client
 
 from app.db.supabase import get_supabase_client
@@ -61,13 +61,15 @@ async def get_member(
 @router.post("", response_model=SuccessResponse, status_code=status.HTTP_201_CREATED)
 async def create_member(
     data: MemberCreate,
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
     service: MemberService = Depends(get_service),
 ):
     """
     Add a member to a group.
     If the group is Active, automatically issues the loan cycle and loan transaction.
+    For renewed groups (Round 2+), executes atomically and supports Idempotency-Key retries.
     """
-    member = service.create_member(data)
+    member = service.create_member(data, idempotency_key=idempotency_key)
     return SuccessResponse(message="Member added successfully.", data=member)
 
 

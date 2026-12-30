@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useForm } from 'react-hook-form';
 import { Button } from '@/components/ui/Button';
@@ -25,6 +25,14 @@ interface MemberFormModalProps {
   onSuccess?: (memberName: string) => void;
 }
 
+function generateMemberIdempotencyKey(): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+  return `member-add-${rand}`;
+}
+
 export function MemberFormModal({
   isOpen,
   onClose,
@@ -36,6 +44,9 @@ export function MemberFormModal({
   const { places } = usePlacesRoute({ enabled: isOpen });
   const { mutateAsync: createMember, isPending: isCreating } = useCreateMember();
   const [apiError, setApiError] = useState<string | null>(null);
+  // Retains one unique Idempotency-Key per distinct submission intent across retries
+  // (including uncertain network responses); regenerates when payload changes or modal resets.
+  const idempotencyRef = useRef<{ fingerprint: string; key: string } | null>(null);
 
   // Lock body scroll while modal is open
   useEffect(() => {
@@ -82,6 +93,7 @@ export function MemberFormModal({
   const selectedGroup = groups.find((g) => g.id === watchedGroupId);
 
   const handleClose = () => {
+    idempotencyRef.current = null;
     reset();
     setApiError(null);
     onClose();
@@ -103,17 +115,27 @@ export function MemberFormModal({
 
   const onSubmit = async (data: MemberCreate) => {
     setApiError(null);
+    const payload: MemberCreate = {
+      group_id: data.group_id,
+      member_name: data.member_name.trim(),
+      phone_number: data.phone_number.trim(),
+      address: data.address.trim(),
+      joined_date: data.joined_date || undefined,
+      nominee: data.nominee?.trim() || undefined,
+      id_proof: data.id_proof?.trim() || undefined,
+      remarks: data.remarks?.trim() || undefined,
+    };
+    const fingerprint = JSON.stringify(payload);
+    if (!idempotencyRef.current || idempotencyRef.current.fingerprint !== fingerprint) {
+      idempotencyRef.current = {
+        fingerprint,
+        key: generateMemberIdempotencyKey(),
+      };
+    }
+    const idempotencyKey = idempotencyRef.current.key;
     try {
-      const createdMember = await createMember({
-        group_id: data.group_id,
-        member_name: data.member_name.trim(),
-        phone_number: data.phone_number.trim(),
-        address: data.address.trim(),
-        joined_date: data.joined_date || undefined,
-        nominee: data.nominee?.trim() || undefined,
-        id_proof: data.id_proof?.trim() || undefined,
-        remarks: data.remarks?.trim() || undefined,
-      });
+      const createdMember = await createMember({ payload, idempotencyKey });
+      idempotencyRef.current = null;
       onSuccess?.(createdMember.member_name);
       handleClose();
     } catch (err: unknown) {

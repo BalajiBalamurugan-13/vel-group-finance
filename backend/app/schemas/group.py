@@ -170,6 +170,10 @@ class GroupResponse(BaseModel):
     member_count: int = 0
     total_group_amount: Decimal = Decimal("0.00")
     total_collected: Decimal = Decimal("0.00")
+    current_round_id: Optional[UUID] = None
+    current_round_number: int = 1
+    current_round_collected: Optional[Decimal] = None
+    lifetime_collected: Optional[Decimal] = None
     weekly_installment: Optional[Decimal] = None
     scheme_weekly_installment: Optional[Decimal] = None
     contractual_repayment: Optional[Decimal] = None

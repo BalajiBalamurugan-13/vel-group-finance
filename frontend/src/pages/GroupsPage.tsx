@@ -21,6 +21,8 @@ import {
   GroupFormModal,
   UpdateGroupFormModal,
   GroupStatusConfirmModal,
+  RenewGroupModal,
+  GroupRoundHistoryModal,
   type Group,
   type GroupFiltersState,
   type GroupStatus,
@@ -56,6 +58,8 @@ export function GroupsPage() {
 
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [editingGroup, setEditingGroup] = useState<Group | null>(null);
+  const [renewingGroup, setRenewingGroup] = useState<Group | null>(null);
+  const [historyGroup, setHistoryGroup] = useState<Group | null>(null);
   const [statusConfirmState, setStatusConfirmState] = useState<{
     group: Group | null;
     targetStatus: GroupStatus | null;
@@ -210,6 +214,8 @@ export function GroupsPage() {
           groups={sortedGroups}
           onEdit={setEditingGroup}
           onRequestStatusChange={handleRequestStatusChange}
+          onRenew={setRenewingGroup}
+          onViewRounds={setHistoryGroup}
           onCreateNew={() => setIsCreateOpen(true)}
         />
       )}
@@ -243,6 +249,27 @@ export function GroupsPage() {
         }
         onConfirm={handleConfirmStatusChange}
         isLoading={isUpdatingStatus}
+      />
+
+      <RenewGroupModal
+        group={renewingGroup}
+        isOpen={Boolean(renewingGroup)}
+        onClose={() => setRenewingGroup(null)}
+        onSuccess={(result) => {
+          setSuccessToast({
+            message: language === 'ta' ? 'குழு கடன் புதுப்பிக்கப்பட்டது' : 'Group Renewed Successfully',
+            description:
+              language === 'ta'
+                ? `${result.group_name} — சுற்று ${result.round_number} (${result.participant_count} உறுப்பினர்கள்)`
+                : `${result.group_name} — Round ${result.round_number} (${result.participant_count} members)`,
+          });
+        }}
+      />
+
+      <GroupRoundHistoryModal
+        group={historyGroup}
+        isOpen={Boolean(historyGroup)}
+        onClose={() => setHistoryGroup(null)}
       />
     </PageContainer>
   );

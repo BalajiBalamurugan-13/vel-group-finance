@@ -9,3 +9,5 @@ export * from './components/GroupFilters';
 export * from './components/GroupFormModal';
 export * from './components/UpdateGroupFormModal';
 export * from './components/GroupStatusConfirmModal';
+export * from './components/RenewGroupModal';
+export * from './components/GroupRoundHistoryModal';

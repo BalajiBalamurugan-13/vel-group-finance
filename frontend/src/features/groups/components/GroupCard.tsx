@@ -1,6 +1,6 @@
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
-import { Edit2, Play, CheckCircle2, Users, Calendar, MapPin } from 'lucide-react';
+import { Edit2, Play, CheckCircle2, Users, Calendar, MapPin, RefreshCw, History } from 'lucide-react';
 import { GroupStatusBadge } from './GroupStatusBadge';
 import {
   type PlaceRouteConfig,
@@ -13,6 +13,8 @@ interface GroupCardProps {
   group: Group;
   onEdit: (group: Group) => void;
   onRequestStatusChange: (group: Group, targetStatus: GroupStatus) => void;
+  onRenew?: (group: Group) => void;
+  onViewRounds?: (group: Group) => void;
   formatMoney: (val: number) => string;
   places?: PlaceRouteConfig[];
   placeLookup?: Map<string, PlaceRouteConfig>;
@@ -22,6 +24,8 @@ export function GroupCard({
   group,
   onEdit,
   onRequestStatusChange,
+  onRenew,
+  onViewRounds,
   formatMoney,
   places = [],
   placeLookup = new Map(),
@@ -42,6 +46,11 @@ export function GroupCard({
               {group.group_code && (
                 <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-secondary-100 text-secondary-600 flex-shrink-0">
                   {group.group_code}
+                </span>
+              )}
+              {(group.current_round_number ?? 1) > 1 && (
+                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-primary-50 text-primary-700 border border-primary-200 flex-shrink-0">
+                  R{group.current_round_number}
                 </span>
               )}
             </div>
@@ -147,6 +156,25 @@ export function GroupCard({
             </div>
           </div>
         </div>
+        {(group.current_round_number ?? 1) > 1 &&
+          (group.current_round_collected != null || group.lifetime_collected != null) && (
+            <div className="mt-2 pt-2 border-t border-border/70 flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-secondary-600">
+                {language === 'ta' ? `சுற்று ${group.current_round_number} வசூல்:` : `Round ${group.current_round_number} collected:`}{' '}
+                <strong className="font-mono text-emerald-700">
+                  {formatMoney(Number(group.current_round_collected ?? 0))}
+                </strong>
+              </span>
+              {group.lifetime_collected != null && (
+                <span className="text-secondary-500">
+                  {language === 'ta' ? 'மொத்தம்:' : 'Lifetime:'}{' '}
+                  <strong className="font-mono text-secondary-700">
+                    {formatMoney(Number(group.lifetime_collected))}
+                  </strong>
+                </span>
+              )}
+            </div>
+          )}
       </div>
 
       {/* Remarks if any */}
@@ -184,15 +212,28 @@ export function GroupCard({
 
         {group.status === 'Active' && (
           <>
-            <Button
-              variant="ghost"
-              size="sm"
-              leftIcon={<Edit2 className="h-3.5 w-3.5" />}
-              onClick={() => onEdit(group)}
-              className="text-secondary-600 hover:text-secondary-900"
-            >
-              {language === 'ta' ? 'திருத்து' : 'Edit'}
-            </Button>
+            <div className="flex items-center gap-1">
+              <Button
+                variant="ghost"
+                size="sm"
+                leftIcon={<Edit2 className="h-3.5 w-3.5" />}
+                onClick={() => onEdit(group)}
+                className="text-secondary-600 hover:text-secondary-900"
+              >
+                {language === 'ta' ? 'திருத்து' : 'Edit'}
+              </Button>
+              {onViewRounds && (group.current_round_number ?? 1) > 1 && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  leftIcon={<History className="h-3.5 w-3.5" />}
+                  onClick={() => onViewRounds(group)}
+                  className="text-secondary-600 hover:text-secondary-900"
+                >
+                  {language === 'ta' ? 'சுற்றுகள்' : 'Rounds'}
+                </Button>
+              )}
+            </div>
             <Button
               variant="outline"
               size="sm"
@@ -206,10 +247,32 @@ export function GroupCard({
         )}
 
         {group.status === 'Completed' && (
-          <div className="w-full text-center py-0.5">
-            <span className="text-xs text-secondary-400 font-medium">
-              {language === 'ta' ? 'கடன் சுழற்சி முடிந்தது' : 'Loan cycle completed'}
-            </span>
+          <div className="w-full flex items-center justify-between gap-2">
+            {onViewRounds ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                leftIcon={<History className="h-3.5 w-3.5" />}
+                onClick={() => onViewRounds(group)}
+                className="text-secondary-600 hover:text-secondary-900"
+              >
+                {language === 'ta' ? 'சுற்றுகள்' : 'Rounds'}
+              </Button>
+            ) : (
+              <span className="text-xs text-secondary-400 font-medium">
+                {language === 'ta' ? 'கடன் சுழற்சி முடிந்தது' : 'Loan cycle completed'}
+              </span>
+            )}
+            {onRenew && (
+              <Button
+                variant="primary"
+                size="sm"
+                leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                onClick={() => onRenew(group)}
+              >
+                {language === 'ta' ? 'கடன் புதுப்பி' : 'Renew Loan'}
+              </Button>
+            )}
           </div>
         )}
 

@@ -10,6 +10,8 @@ interface GroupListProps {
   groups: Group[];
   onEdit: (group: Group) => void;
   onRequestStatusChange: (group: Group, targetStatus: GroupStatus) => void;
+  onRenew?: (group: Group) => void;
+  onViewRounds?: (group: Group) => void;
   onCreateNew?: () => void;
 }
 
@@ -17,6 +19,8 @@ export function GroupList({
   groups,
   onEdit,
   onRequestStatusChange,
+  onRenew,
+  onViewRounds,
   onCreateNew,
 }: GroupListProps) {
   const { places } = usePlacesRoute();
@@ -61,6 +65,8 @@ export function GroupList({
             group={group}
             onEdit={onEdit}
             onRequestStatusChange={onRequestStatusChange}
+            onRenew={onRenew}
+            onViewRounds={onViewRounds}
             formatMoney={formatMoney}
             places={places}
             placeLookup={placeLookup}
@@ -74,6 +80,8 @@ export function GroupList({
           groups={groups}
           onEdit={onEdit}
           onRequestStatusChange={onRequestStatusChange}
+          onRenew={onRenew}
+          onViewRounds={onViewRounds}
           formatMoney={formatMoney}
           places={places}
           placeLookup={placeLookup}
